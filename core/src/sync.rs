@@ -1,7 +1,7 @@
 //! One full sync pass, shared by the CLI and the app: other devices -> push queue -> own snapshot.
 
 use crate::eventkit::{self, EventKit};
-use crate::google::{Auth, Google};
+use crate::google::{self, Auth, Google};
 use crate::outbox::{self, Remote, Router};
 use crate::{devsync, gcal, setting};
 use rusqlite::Connection;
@@ -15,8 +15,14 @@ pub struct Report {
 
 pub fn run(db: &Connection) -> Result<Report, String> {
     let mut rep = Report::default();
+    // Google only when this device has signed in; an Apple-only user (or an expired Google login) must
+    // not lose Apple sync.
     let mut google = match Auth::new() {
-        Ok(a) => Some(Google::new(a, db)),
+        Ok(a) if google::signed_in() => Some(Google::new(a, db)),
+        Ok(_) => {
+            rep.lines.push("google: not signed in".into());
+            None
+        }
         Err(e) => {
             rep.lines.push(format!("google: skipped ({e})"));
             None
@@ -27,8 +33,8 @@ pub fn run(db: &Connection) -> Result<Report, String> {
         match devsync::pull(db, &mut g.http) {
             Ok(d) => rep.lines.push(format!("devices: {} new, {} updated, {} conflicts", d.added, d.updated, d.conflicts)),
             Err(outbox::Failure::Auth(m)) => {
-                rep.error = Some(m);
-                return Ok(rep);
+                rep.error.get_or_insert(m);
+                google = None; // expired login: skip Google for this run, keep going with Apple
             }
             Err(e) => return Err(e.to_string()),
         }
@@ -37,8 +43,7 @@ pub fn run(db: &Connection) -> Result<Report, String> {
         match gcal::pull(db, &mut g.http, "primary") {
             Ok(c) => rep.lines.push(format!("google calendar: {} new, {} updated, {} deleted, {} conflicts", c.added, c.updated, c.deleted, c.conflicts)),
             Err(outbox::Failure::Auth(m)) => {
-                rep.error = Some(m);
-                return Ok(rep);
+                rep.error.get_or_insert(m);
             }
             // a failed pull must not stop pushing; it is retried on the next sync
             Err(e) => rep.lines.push(format!("google calendar pull failed: {e}")),
@@ -66,8 +71,8 @@ pub fn run(db: &Connection) -> Result<Report, String> {
     }
     let r = outbox::process(db, &mut Router(remotes)).map_err(|e| e.to_string())?;
     rep.lines.push(format!("pushed {}, will retry {}, failed {}", r.done, r.retried, r.failed));
-    if r.auth_error.is_some() {
-        rep.error = r.auth_error;
+    if let Some(m) = r.auth_error {
+        rep.error.get_or_insert(m);
     }
     if let (Some(g), None) = (google.as_mut(), &rep.error) {
         devsync::push(db, &mut g.http).map_err(|e| e.to_string())?;

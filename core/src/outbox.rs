@@ -116,12 +116,18 @@ pub struct Report {
 
 pub fn process(conn: &Connection, remote: &mut dyn Remote) -> Result<Report> {
     let mut report = Report::default();
+    // A target that needs the user (sign-in, permission) is skipped for this run; the others carry on.
+    let mut blocked: Vec<String> = vec![];
     loop {
-        let due: Vec<Entry> = due_entries(conn)?.into_iter().filter(|e| remote.supports(&e.target)).collect();
+        let due: Vec<Entry> =
+            due_entries(conn)?.into_iter().filter(|e| remote.supports(&e.target) && !blocked.contains(&e.target)).collect();
         if due.is_empty() {
             return Ok(report);
         }
         for e in due {
+            if blocked.contains(&e.target) {
+                continue; // an earlier row of this batch just hit a login problem
+            }
             let existing = link(conn, &e.item_id, &e.target)?;
             match remote.push(&e, existing.as_ref()) {
                 Ok(new_link) => {
@@ -145,8 +151,8 @@ pub fn process(conn: &Connection, remote: &mut dyn Remote) -> Result<Report> {
                 }
                 Err(Failure::Auth(msg)) => {
                     conn.execute("UPDATE outbox SET last_error=?1 WHERE id=?2", params![msg, e.id])?;
-                    report.auth_error = Some(msg);
-                    return Ok(report);
+                    report.auth_error.get_or_insert(msg);
+                    blocked.push(e.target.clone());
                 }
                 Err(Failure::Permanent(msg)) => {
                     conn.execute("UPDATE outbox SET attempts=?1, last_error=?2 WHERE id=?3", params![MAX_ATTEMPTS, msg, e.id])?;
@@ -298,6 +304,30 @@ mod tests {
         assert_eq!(process(&db, &mut fake).unwrap().failed, 1);
         assert_eq!(process(&db, &mut fake).unwrap(), Report::default());
         assert_eq!(count(&db), 1);
+    }
+
+    #[test]
+    fn one_target_needing_a_login_does_not_stop_the_others() {
+        struct Split;
+        impl Remote for Split {
+            fn push(&mut self, e: &Entry, _: Option<&Link>) -> std::result::Result<Option<Link>, Failure> {
+                if e.target == "google_calendar" {
+                    Err(Failure::Auth("sign in".into()))
+                } else {
+                    Ok(Some(Link { container_id: None, external_id: "x".into(), etag: None }))
+                }
+            }
+        }
+        let db = open_in_memory().unwrap();
+        create(&db, &event("to google")).unwrap();
+        create(&db, &event("to google too")).unwrap();
+        crate::set_setting(&db, "reminders_target", "eventkit").unwrap();
+        create(&db, &Item::new("task", "to apple", "t")).unwrap();
+        let r = process(&db, &mut Split).unwrap();
+        assert_eq!((r.done, r.auth_error.as_deref()), (1, Some("sign in")));
+        assert_eq!(count(&db), 2); // both Google rows wait, attempts untouched
+        let attempts: u32 = db.query_row("SELECT MAX(attempts) FROM outbox", [], |r| r.get(0)).unwrap();
+        assert_eq!(attempts, 0);
     }
 
     #[test]
