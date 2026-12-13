@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use rusqlite::{params, Connection, Result, Row};
 use std::path::Path;
 
+pub mod google;
 pub mod outbox;
 
 pub fn version() -> &'static str {
