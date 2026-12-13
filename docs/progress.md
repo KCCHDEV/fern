@@ -65,3 +65,10 @@
 - The app syncs in the background every 5 minutes and right after Calendar/Reminders change on the Mac (helper long-poll of EKEventStoreChanged, 15s minimum gap), then refreshes the list. The helper quits when its parent's pipe closes, so no orphan processes.
 - Verified: unit tests with a fake helper; the helper exits on stdin EOF; the app starts, spawns the helper and leaves none behind. **Not verified:** a real Calendar/Reminders round trip (needs the permission prompt accepted by a human).
 - Known limits: recurring Apple events are treated as separate occurrences; reminders in different lists share the default list when pushed; each background pass starts a short-lived second helper; Google Tasks is not implemented (Apple Reminders only).
+
+## M8 Tray, Windows and release
+- Tauri tray icon (left click toggles the window, menu: open / sync now / quit). Closing the window hides it; the tray is the way to quit. On Windows the same window and global shortcut act as the quick-input window (no native widget in v1).
+- `release.yml`: on a `v*` tag, builds installers on macOS and Windows with `tauri-action` (draft release), injecting `FERN_GOOGLE_CLIENT_ID/_SECRET` from repository secrets. On macOS it builds the Swift helper and bundles it as a sidecar (`app/src-tauri/tauri.helper.conf.json`, applied only for release builds so normal builds do not need the binary).
+- **Not verified:** CI and the release workflow have never run (nothing is pushed yet); Windows has never been built or run (no Windows machine here); the tray was only checked to start without errors.
+- **Needs the project owner:** Apple Developer ID signing + notarization for the Mac app and helper (entitlements file is ready), Windows code signing, Google OAuth verification, and the two repository secrets.
+- M6 (WidgetKit widget + App Intents) is **not started**: it needs full Xcode, which is not installed on this machine.

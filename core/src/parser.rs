@@ -115,7 +115,8 @@ fn grab_time(work: &mut String) -> Option<NaiveTime> {
         return hm(13, if c.name("h").is_some() { 30 } else { 0 });
     }
     // (pattern, hour from the spoken number); the Thai clock counts differently per period
-    let table: [(String, fn(u32) -> Option<u32>); 8] = [
+    type Hour = fn(u32) -> Option<u32>;
+    let table: [(String, Hour); 8] = [
         (format!("ตี\\s*{N}{HALF}"), |n| (1..=5).contains(&n).then_some(n)),
         (format!("{N}\\s*ทุ่ม{HALF}"), |n| (1..=5).contains(&n).then_some(n + 18)),
         (format!("บ่าย\\s*{N}(?:\\s*โมง)?{HALF}"), |n| (1..=6).contains(&n).then_some(n + 12)),

@@ -7,7 +7,11 @@ use fern_core::{
     set_setting, setting, Item,
 };
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager, WindowEvent};
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Emitter, Manager, WindowEvent,
+};
 use std::time::{Duration, Instant};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
@@ -121,6 +125,47 @@ async fn problems() -> Result<Vec<Value>, String> {
     .await
 }
 
+fn show(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
+/// The tray is the always-there entry point (and the only way to really quit, since closing hides).
+fn tray(app: &tauri::App) -> tauri::Result<()> {
+    let open = MenuItem::with_id(app, "open", "เปิด Fern", true, None::<&str>)?;
+    let sync = MenuItem::with_id(app, "sync", "ซิงก์ตอนนี้", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "ออก", true, None::<&str>)?;
+    let mut tray = TrayIconBuilder::new()
+        .tooltip("Fern")
+        .menu(&Menu::with_items(app, &[&open, &sync, &quit])?)
+        .show_menu_on_left_click(false) // left click toggles the window, right click opens the menu
+        .on_menu_event(|app, e| match e.id.as_ref() {
+            "open" => show(app),
+            "sync" => {
+                let app = app.clone();
+                std::thread::spawn(move || {
+                    let _ = db().and_then(|c| fern_core::sync::run(&c));
+                    let _ = app.emit("synced", ());
+                });
+            }
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|t, e| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+                toggle(t.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    tray.build(app)?;
+    Ok(())
+}
+
 fn toggle(app: &AppHandle) {
     let Some(w) = app.get_webview_window("main") else { return };
     if w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false) {
@@ -180,11 +225,12 @@ fn main() {
             if let Err(e) = app.global_shortcut().register("CommandOrControl+Shift+Space") {
                 eprintln!("global shortcut unavailable: {e}");
             }
+            tray(app)?;
             let handle = app.handle().clone();
             std::thread::spawn(move || background_sync(handle));
             Ok(())
         })
-        // Closing hides the window so the shortcut keeps working; quit from the tray or Cmd/Ctrl+Q.
+        // Closing hides the window so the shortcut and the tray keep working; quit from the tray.
         .on_window_event(|w, e| {
             if let WindowEvent::CloseRequested { api, .. } = e {
                 api.prevent_close();

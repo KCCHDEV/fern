@@ -1,0 +1,48 @@
+# Builds installers when a version tag is pushed: git tag v0.1.0 && git push --tags
+# Repository secrets needed: FERN_GOOGLE_CLIENT_ID, FERN_GOOGLE_CLIENT_SECRET (the public app's Google OAuth client).
+name: Release
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # The Mac helper ships inside Fern.app next to the main binary (core finds it there).
+      # Not signed/notarized here: that needs Apple Developer secrets (see docs/progress.md).
+      - name: Build the Mac helper
+        if: runner.os == 'macOS'
+        run: |
+          swift build -c release
+          mkdir -p ../app/src-tauri/binaries
+          cp .build/release/FernHelper "../app/src-tauri/binaries/FernHelper-$(rustc -vV | sed -n 's/host: //p')"
+        working-directory: mac-helper
+
+      - run: npm ci
+        working-directory: app
+
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FERN_GOOGLE_CLIENT_ID: ${{ secrets.FERN_GOOGLE_CLIENT_ID }}
+          FERN_GOOGLE_CLIENT_SECRET: ${{ secrets.FERN_GOOGLE_CLIENT_SECRET }}
+        with:
+          projectPath: app
+          tagName: ${{ github.ref_name }}
+          releaseName: Fern ${{ github.ref_name }}
+          releaseDraft: true
+          args: ${{ runner.os == 'macOS' && '--config src-tauri/tauri.helper.conf.json' || '' }}
