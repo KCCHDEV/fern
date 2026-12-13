@@ -9,3 +9,9 @@ name = "fern_core"
 [[bin]]
 name = "fern"
 path = "src/main.rs"
+
+[dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+uuid = { version = "1", features = ["v7"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+dirs = "5"
