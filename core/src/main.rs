@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 use fern_core::parser::{self, AiConfig, OpenAiHttp};
-use fern_core::{create, devsync, google::{Auth, Google}, list, open, outbox, Item};
+use fern_core::outbox::Remote;
+use fern_core::{create, devsync, eventkit::{self, EventKit}, google::{Auth, Google}, list, open, outbox, setting, set_setting, Item};
 use std::io::{BufRead, Write};
 use std::{env, error::Error, fs, path::PathBuf, process::exit};
 
@@ -8,9 +9,11 @@ const KINDS: [&str; 5] = ["event", "task", "expense", "habit", "note"];
 const USAGE: &str = "usage: fern add [--yes] <text, e.g. \"พรุ่งนี้บ่ายสาม ประชุมลูกค้า 1 ชม.\">
        fern add --type event|task|expense|habit|note [--start RFC3339] [--end RFC3339] [--all-day] [--amount N] <title>
        fern config ai <endpoint> <model>   OpenAI-compatible server for smarter parsing (API key read from stdin, optional)
+       fern config set <event_target|reminders_target|eventkit_calendar_id|eventkit_list_id> <value>
+                event_target: google (default) or eventkit; reminders_target: eventkit pushes tasks to Apple Reminders
        fern list
        fern login   sign in to Google in your browser
-       fern sync    push queued changes to Google";
+       fern sync    sync devices and push queued changes (Google, Apple Calendar/Reminders)";
 
 fn db_path() -> PathBuf {
     env::var_os("FERN_DB").map(PathBuf::from).unwrap_or_else(|| {
@@ -94,18 +97,43 @@ fn add(path: &PathBuf, mut args: Vec<String>) -> Result<(), Box<dyn Error>> {
 
 fn sync(path: &PathBuf) -> Result<(), Box<dyn Error>> {
     let db = open(path)?;
-    let mut google = Google::new(Auth::new()?, &db);
-    // Other devices' changes first, so stale local pushes are dropped before they go out.
-    let d = devsync::pull(&db, &mut google.http).map_err(|e| e.to_string())?;
-    println!("devices: {} new, {} updated, {} conflicts", d.added, d.updated, d.conflicts);
-    let r = outbox::process(&db, &mut google)?;
-    println!("google: synced {}, will retry {}, failed {}", r.done, r.retried, r.failed);
+    let mut google = match Auth::new() {
+        Ok(a) => Some(Google::new(a, &db)),
+        Err(e) => {
+            eprintln!("google: skipped ({e})");
+            None
+        }
+    };
+    if let Some(g) = google.as_mut() {
+        // Other devices' changes first, so stale local pushes are dropped before they go out.
+        let d = devsync::pull(&db, &mut g.http).map_err(|e| e.to_string())?;
+        println!("devices: {} new, {} updated, {} conflicts", d.added, d.updated, d.conflicts);
+    }
+    let mut helper = if cfg!(target_os = "macos") { eventkit::find_binary().map(|b| eventkit::spawn(&b)).transpose()? } else { None };
+    let mut apple = helper.as_mut().map(|h| EventKit {
+        http: &mut h.http,
+        calendar_id: setting(&db, "eventkit_calendar_id").ok().flatten(),
+        list_id: setting(&db, "eventkit_list_id").ok().flatten(),
+    });
+    let mut remotes: Vec<(&'static str, &mut dyn Remote)> = vec![];
+    if let Some(g) = google.as_mut() {
+        remotes.push(("google", g));
+    }
+    if let Some(a) = apple.as_mut() {
+        remotes.push(("eventkit", a));
+    }
+    let r = outbox::process(&db, &mut outbox::Router(remotes))?;
+    println!("pushed {}, will retry {}, failed {}", r.done, r.retried, r.failed);
     if let Some(e) = r.auth_error {
         return Err(e.into());
     }
-    devsync::push(&db, &mut google.http).map_err(|e| e.to_string())?;
+    if let Some(g) = google.as_mut() {
+        devsync::push(&db, &mut g.http).map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
+
+const CONFIG_KEYS: [&str; 4] = ["event_target", "reminders_target", "eventkit_calendar_id", "eventkit_list_id"];
 
 fn run() -> Result<(), Box<dyn Error>> {
     let mut args: Vec<String> = env::args().skip(1).collect();
@@ -130,6 +158,10 @@ fn run() -> Result<(), Box<dyn Error>> {
             std::io::stdin().lock().read_line(&mut key)?;
             let key = key.trim();
             AiConfig::save(&open(&path)?, &args[2], &args[3], (!key.is_empty()).then_some(key))?;
+            println!("saved");
+        }
+        Some("config") if args.len() == 4 && args[1] == "set" && CONFIG_KEYS.contains(&args[2].as_str()) => {
+            set_setting(&open(&path)?, &args[2], &args[3])?;
             println!("saved");
         }
         Some("login") => Auth::new()?.login()?,

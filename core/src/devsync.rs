@@ -54,7 +54,8 @@ pub fn device_id(conn: &Connection) -> Result<String, Failure> {
 
 pub fn export(conn: &Connection, device: &str) -> Result<Snapshot, Failure> {
     let links = conn
-        .prepare("SELECT item_id, target, container_id, external_id, etag FROM links")
+        // EventKit ids belong to one Mac, so they are not shared
+        .prepare("SELECT item_id, target, container_id, external_id, etag FROM links WHERE target NOT LIKE 'eventkit%'")
         .and_then(|mut s| {
             s.query_map([], |r| {
                 Ok(LinkRow { item_id: r.get(0)?, target: r.get(1)?, container_id: r.get(2)?, external_id: r.get(3)?, etag: r.get(4)? })

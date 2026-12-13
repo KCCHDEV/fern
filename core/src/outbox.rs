@@ -2,7 +2,7 @@
 //! One lane per (item_id, target): only the oldest row of a lane runs, so an update can
 //! never overtake its create.
 
-use crate::Item;
+use crate::{setting, Item};
 use chrono::{Duration, SecondsFormat, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Result};
 
@@ -13,13 +13,17 @@ pub fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-/// event -> Calendar; expense/habit -> Sheets (append-only log, create only).
-fn targets(kind: &str, op: &str) -> &'static [&'static str] {
-    match (kind, op) {
-        ("event", _) => &["google_calendar"],
-        ("expense" | "habit", "create") => &["google_sheets"],
-        _ => &[],
-    }
+/// Where an item is pushed. event -> Google Calendar (default) or Apple Calendar; task -> Apple
+/// Reminders when enabled; expense/habit -> Sheets (append-only log, create only).
+/// Per-device settings: `event_target` = google|eventkit, `reminders_target` = eventkit|off.
+fn targets(conn: &Connection, kind: &str, op: &str) -> Result<Vec<&'static str>> {
+    Ok(match (kind, op) {
+        ("event", _) if setting(conn, "event_target")?.as_deref() == Some("eventkit") => vec!["eventkit_event"],
+        ("event", _) => vec!["google_calendar"],
+        ("task", _) if setting(conn, "reminders_target")?.as_deref() == Some("eventkit") => vec!["eventkit_reminder"],
+        ("expense" | "habit", "create") => vec!["google_sheets"],
+        _ => vec![],
+    })
 }
 
 pub struct Link {
@@ -55,13 +59,17 @@ impl std::fmt::Display for Failure {
 }
 
 pub trait Remote {
+    /// Rows for targets this remote cannot reach right now stay queued, untouched.
+    fn supports(&self, _target: &str) -> bool {
+        true
+    }
     /// Returns the link to store (create/update) or None (delete).
     fn push(&mut self, e: &Entry, link: Option<&Link>) -> std::result::Result<Option<Link>, Failure>;
 }
 
 /// Call inside the same transaction as the item write, so a change is never lost.
 pub fn enqueue(conn: &Connection, item: &Item, op: &str) -> Result<()> {
-    for target in targets(&item.kind, op) {
+    for target in targets(conn, &item.kind, op)? {
         if op == "delete" {
             // Superseded: drop the lane's pending work; only tell the remote if it ever got the item.
             conn.execute("DELETE FROM outbox WHERE item_id=?1 AND target=?2", params![item.id, target])?;
@@ -103,7 +111,7 @@ pub struct Report {
 pub fn process(conn: &Connection, remote: &mut dyn Remote) -> Result<Report> {
     let mut report = Report::default();
     loop {
-        let due = due_entries(conn)?;
+        let due: Vec<Entry> = due_entries(conn)?.into_iter().filter(|e| remote.supports(&e.target)).collect();
         if due.is_empty() {
             return Ok(report);
         }
@@ -163,6 +171,23 @@ fn due_entries(conn: &Connection) -> Result<Vec<Entry>> {
         Ok(Entry { id: r.get(0)?, item_id: r.get(1)?, target: r.get(2)?, op: r.get(3)?, payload: r.get(4)?, attempts: r.get(5)? })
     })?
     .collect()
+}
+
+/// Sends each row to the remote that owns its target (by prefix: "google", "eventkit").
+pub struct Router<'a>(pub Vec<(&'static str, &'a mut dyn Remote)>);
+
+impl Remote for Router<'_> {
+    fn supports(&self, target: &str) -> bool {
+        self.0.iter().any(|(p, r)| target.starts_with(p) && r.supports(target))
+    }
+    fn push(&mut self, e: &Entry, link: Option<&Link>) -> std::result::Result<Option<Link>, Failure> {
+        for (prefix, r) in self.0.iter_mut() {
+            if e.target.starts_with(*prefix) {
+                return r.push(e, link);
+            }
+        }
+        Err(Failure::Permanent(format!("no remote for {}", e.target)))
+    }
 }
 
 /// The item as it was when queued.
@@ -317,6 +342,31 @@ mod tests {
         process(&db, &mut fake).unwrap();
         assert_eq!(fake.calls, ["create:gone", "delete:gone"]);
         assert!(link(&db, &ev.id, "google_calendar").unwrap().is_none());
+    }
+
+    #[test]
+    fn settings_choose_the_targets_and_unreachable_ones_wait() {
+        let db = open_in_memory().unwrap();
+        crate::set_setting(&db, "event_target", "eventkit").unwrap();
+        crate::set_setting(&db, "reminders_target", "eventkit").unwrap();
+        create(&db, &event("meet")).unwrap();
+        create(&db, &Item::new("task", "milk", "t")).unwrap();
+        let targets: Vec<String> =
+            db.prepare("SELECT target FROM outbox ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        assert_eq!(targets, ["eventkit_event", "eventkit_reminder"]);
+
+        struct OnlyGoogle;
+        impl Remote for OnlyGoogle {
+            fn supports(&self, t: &str) -> bool {
+                t.starts_with("google")
+            }
+            fn push(&mut self, _: &Entry, _: Option<&Link>) -> std::result::Result<Option<Link>, Failure> {
+                panic!("must not be called")
+            }
+        }
+        let mut g = OnlyGoogle;
+        let r = process(&db, &mut Router(vec![("google", &mut g)])).unwrap();
+        assert_eq!((r, count(&db)), (Report::default(), 2)); // still queued for when the helper is there
     }
 
     #[test]

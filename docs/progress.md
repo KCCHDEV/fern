@@ -38,3 +38,11 @@
 - Uncertain parses (low confidence, invalid AI output, event without date, expense without amount) are shown as a draft and need a "y" (or `--yes`).
 - Choices to review: a bare weekday ("ศุกร์") means the coming one, and today counts; "ศุกร์หน้า" is that weekday in the next Mon-Sun week; a bare "สามโมง" is ambiguous and left to the AI/confirmation.
 - Not tested against a real LLM (replies are faked).
+
+## M4 mac-helper (EventKit)
+- Contract first: `docs/helper-api.md`. Helper = SwiftPM executable, loopback HTTP + bearer token (random per launch, passed to the child via env, never stored), EventKit events and reminders CRUD, calendar list, and a change long-poll. Info.plist (usage strings) is embedded at link time; entitlements file for signing is `mac-helper/FernHelper.entitlements`. No business logic in Swift.
+- Core: `eventkit.rs` (client + spawn + `EventKit` outbox remote), `outbox::Router` (google / eventkit), `Remote::supports` so rows for an unreachable target stay queued. Routing is per-device via `fern config set`: `event_target` (google default | eventkit), `reminders_target` (eventkit). EventKit link ids are device-local so they are excluded from device sync.
+- Verified: helper builds, serves and rejects bad tokens (curl); `fern sync` spawns it, routes events/tasks to it, gets `403 access_denied` and keeps the rows queued without burning attempts.
+- **Not verified (needs a human at the Mac):** the macOS permission prompt and real reads/writes in Calendar/Reminders. Swift unit tests exist (HTTP parser, dates) but only run in CI/with full Xcode.
+- Not done: Contacts endpoint (documented as later), helper bundling/signing for release, writing to Google calendars via EventKit is intentionally blocked by rule 2 (core must choose Google for those). Recurring events: only that occurrence is edited. Reminder due dates keep 00:00.
+- Change notifications: the helper exposes them (`/v1/changes`); core consumes them in M7.

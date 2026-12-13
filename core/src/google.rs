@@ -190,6 +190,12 @@ pub trait Http {
     fn request(&mut self, method: &str, url: &str, body: Option<&Value>) -> Result<(u16, Value), Failure>;
 }
 
+impl<T: Http + ?Sized> Http for &mut T {
+    fn request(&mut self, method: &str, url: &str, body: Option<&Value>) -> Result<(u16, Value), Failure> {
+        (**self).request(method, url, body)
+    }
+}
+
 /// Real HTTP with bearer auth; refreshes the token once on 401.
 pub struct Live(pub Auth);
 
