@@ -7,6 +7,7 @@ use std::path::Path;
 
 pub mod devsync;
 pub mod eventkit;
+pub mod gcal;
 pub mod google;
 pub mod outbox;
 pub mod parser;
@@ -185,6 +186,41 @@ pub fn upsert_remote(conn: &Connection, i: &Item) -> Result<()> {
     // The remote version wins, so any local push still queued for it is stale.
     conn.execute("DELETE FROM outbox WHERE item_id=?1", [&i.id])?;
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Merge {
+    Added,
+    Updated,
+    /// The remote version won over a local one that had also changed since the last sync (logged).
+    Conflict,
+    Kept,
+}
+
+fn instant(ts: &str) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::parse_from_rfc3339(ts).map(|d| d.with_timezone(&chrono::Utc)).unwrap_or(chrono::DateTime::UNIX_EPOCH)
+}
+
+/// Last write wins by parsed `updated_at` (rule 5). Never queues a push; the remote side owns its change.
+/// `remote_wins_tie` makes ties deterministic. Any other write path (device, Google, EventKit) uses this.
+pub fn merge_item(conn: &Connection, remote: &Item, remote_wins_tie: bool, last_sync: Option<&str>, source: &str) -> Result<Merge> {
+    let Some(local) = get_any(conn, &remote.id)? else {
+        upsert_remote(conn, remote)?;
+        return Ok(Merge::Added);
+    };
+    if local == *remote {
+        return Ok(Merge::Kept);
+    }
+    let (r, l) = (instant(&remote.updated_at), instant(&local.updated_at));
+    if r < l || (r == l && !remote_wins_tie) {
+        return Ok(Merge::Kept);
+    }
+    let conflict = last_sync.is_some_and(|t| l > instant(t));
+    if conflict {
+        log_conflict(conn, source, &local, remote)?;
+    }
+    upsert_remote(conn, remote)?;
+    Ok(if conflict { Merge::Conflict } else { Merge::Updated })
 }
 
 /// Rule 5: every conflict is logged.

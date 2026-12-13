@@ -53,3 +53,8 @@
 - Item text is rendered with `textContent` only (items can arrive from other devices).
 - Verified: the app starts and stays up; the UI was exercised in a browser with a mocked backend (add, draft, delete, settings, grouping, an HTML-looking title stays text). **Not verified:** the real window/hotkey interaction, Google login from the app, dark mode (not built), fonts (system fallbacks until IBM Plex Sans Thai / Anuphan are bundled).
 - Not done: editing an existing item, past events/expenses history view, calendar/list pickers (Apple targets use the system defaults; ids can be set with `fern config set`).
+
+## M7a Google -> Fern (incremental)
+- `gcal::pull`: Google Calendar `syncToken` sync (first run: last 30 days; a `410` drops the token and restarts once; the token is saved only after all pages were applied). Pulled events never queue a push; our own pushes are recognised by id (the item id is the event id) and by the stored etag, so echoes do nothing.
+- All merging goes through `merge_item` (last-write-wins on parsed `updated_at`, conflicts logged to `conflicts`), shared with device sync. A cancelled event tombstones the local item; unknown cancellations are ignored.
+- Limits: recurring events (series and instances) are skipped for now; only the `primary` calendar; all-day dates assume Asia/Bangkok. Tested with a fake HTTP layer only, not against real Google.

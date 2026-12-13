@@ -3,7 +3,7 @@
 use crate::eventkit::{self, EventKit};
 use crate::google::{Auth, Google};
 use crate::outbox::{self, Remote, Router};
-use crate::{devsync, setting};
+use crate::{devsync, gcal, setting};
 use rusqlite::Connection;
 
 #[derive(Debug, Default, serde::Serialize)]
@@ -31,6 +31,17 @@ pub fn run(db: &Connection) -> Result<Report, String> {
                 return Ok(rep);
             }
             Err(e) => return Err(e.to_string()),
+        }
+    }
+    if let Some(g) = google.as_mut() {
+        match gcal::pull(db, &mut g.http, "primary") {
+            Ok(c) => rep.lines.push(format!("google calendar: {} new, {} updated, {} deleted, {} conflicts", c.added, c.updated, c.deleted, c.conflicts)),
+            Err(outbox::Failure::Auth(m)) => {
+                rep.error = Some(m);
+                return Ok(rep);
+            }
+            // a failed pull must not stop pushing; it is retried on the next sync
+            Err(e) => rep.lines.push(format!("google calendar pull failed: {e}")),
         }
     }
     let mut helper = if cfg!(target_os = "macos") { eventkit::find_binary().map(|b| eventkit::spawn(&b)).transpose()? } else { None };

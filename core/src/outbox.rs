@@ -96,6 +96,12 @@ pub fn link(conn: &Connection, item_id: &str, target: &str) -> Result<Option<Lin
     .optional()
 }
 
+/// Test helper: which item a Google event id is linked to.
+#[cfg(test)]
+pub fn link_item(conn: &Connection, gid: &str) -> String {
+    conn.query_row("SELECT item_id FROM links WHERE external_id=?1", [gid], |r| r.get(0)).unwrap()
+}
+
 fn backoff_secs(attempts: u32) -> i64 {
     (30i64 << attempts.min(10)).min(3600)
 }

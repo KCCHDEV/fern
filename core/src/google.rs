@@ -237,7 +237,7 @@ impl<'a> Google<'a, Live> {
     }
 }
 
-fn api_url(base: &str, segments: &[&str]) -> String {
+pub(crate) fn api_url(base: &str, segments: &[&str]) -> String {
     let mut u = Url::parse(base).unwrap();
     u.path_segments_mut().unwrap().extend(segments);
     u.into()

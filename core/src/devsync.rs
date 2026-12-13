@@ -3,8 +3,7 @@
 
 use crate::google::Http;
 use crate::outbox::{now, Failure};
-use crate::{all_items, get_any, log_conflict, set_setting, setting, upsert_remote, Item};
-use chrono::{DateTime, Utc};
+use crate::{all_items, merge_item, set_setting, setting, Item, Merge};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -67,32 +66,20 @@ pub fn export(conn: &Connection, device: &str) -> Result<Snapshot, Failure> {
     Ok(Snapshot { version: 1, device: device.into(), written_at: now(), items: all_items(conn).map_err(db)?, links })
 }
 
-fn when(ts: &str) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(ts).map(|d| d.with_timezone(&Utc)).unwrap_or(DateTime::UNIX_EPOCH)
-}
-
 /// Merges another device's snapshot. Never queues pushes: that device pushes its own changes.
 pub fn merge(conn: &Connection, snap: &Snapshot, my_device: &str, last_sync: Option<&str>) -> Result<Stats, Failure> {
     let mut stats = Stats::default();
     let tx = conn.unchecked_transaction().map_err(db)?;
     for remote in &snap.items {
-        let Some(local) = get_any(&tx, &remote.id).map_err(db)? else {
-            upsert_remote(&tx, remote).map_err(db)?;
-            stats.added += 1;
-            continue;
-        };
-        if local == *remote {
-            continue;
-        }
         // Equal timestamps: the larger device id wins, so every device picks the same winner.
-        let remote_wins = (when(&remote.updated_at), snap.device.as_str()) > (when(&local.updated_at), my_device);
-        if remote_wins {
-            if last_sync.is_some_and(|t| when(&local.updated_at) > when(t)) {
-                log_conflict(&tx, "device", &local, remote).map_err(db)?;
+        match merge_item(&tx, remote, snap.device.as_str() > my_device, last_sync, "device").map_err(db)? {
+            Merge::Added => stats.added += 1,
+            Merge::Updated => stats.updated += 1,
+            Merge::Conflict => {
+                stats.updated += 1;
                 stats.conflicts += 1;
             }
-            upsert_remote(&tx, remote).map_err(db)?;
-            stats.updated += 1;
+            Merge::Kept => {}
         }
     }
     for l in &snap.links {
