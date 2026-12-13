@@ -15,4 +15,9 @@ do {
     FileHandle.standardError.write(Data("cannot listen: \(error)\n".utf8))
     exit(1)
 }
+// The parent keeps our stdin open; when it exits (or crashes) the pipe closes and so do we.
+DispatchQueue.global().async {
+    while !FileHandle.standardInput.availableData.isEmpty {}
+    exit(0)
+}
 dispatchMain()

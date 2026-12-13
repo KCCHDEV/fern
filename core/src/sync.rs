@@ -45,6 +45,13 @@ pub fn run(db: &Connection) -> Result<Report, String> {
         }
     }
     let mut helper = if cfg!(target_os = "macos") { eventkit::find_binary().map(|b| eventkit::spawn(&b)).transpose()? } else { None };
+    if let Some(h) = helper.as_mut() {
+        match eventkit::pull(db, &mut h.http) {
+            Ok(c) => rep.lines.push(format!("apple: {} new, {} updated, {} deleted, {} conflicts", c.added, c.updated, c.deleted, c.conflicts)),
+            // not allowed yet / helper hiccup: say so, but the push below still runs for what it can
+            Err(e) => rep.lines.push(format!("apple pull skipped: {e}")),
+        }
+    }
     let mut apple = helper.as_mut().map(|h| EventKit {
         http: &mut h.http,
         calendar_id: setting(db, "eventkit_calendar_id").ok().flatten(),

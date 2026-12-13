@@ -1,0 +1,1 @@
+ALTER TABLE items ADD COLUMN done_at TEXT;

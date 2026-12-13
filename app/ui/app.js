@@ -47,6 +47,7 @@ function groups() {
   };
   const sorted = [...items].sort((a, b) => (when(a) || '9').localeCompare(when(b) || '9'));
   for (const i of sorted) {
+    if (i.done_at) continue; // done tasks are out of the way
     const k = dayKey(i);
     if (!k) add('~', 'ไม่มีวันที่', i);
     else if (k < today && i.kind === 'task') add('0', 'เลยกำหนด', i, 'overdue');
@@ -61,6 +62,12 @@ function row(i) {
   li.className = 'item' + (isNow(i) ? ' now' : '');
   const t = document.createElement('time');
   t.textContent = clock(i);
+  const check = document.createElement('button');
+  check.type = 'button';
+  check.className = 'check';
+  check.hidden = i.kind !== 'task';
+  check.setAttribute('aria-label', 'เสร็จแล้ว ' + i.title);
+  check.onclick = () => invoke('set_done', { id: i.id, done: true }).then(refresh, fail);
   const title = document.createElement('span');
   title.className = 'title';
   title.textContent = i.title;
@@ -73,7 +80,8 @@ function row(i) {
   del.setAttribute('aria-label', 'ลบ ' + i.title);
   del.innerHTML = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>';
   del.onclick = () => invoke('delete_item', { id: i.id }).then(refresh, fail);
-  li.append(t, title, meta, del);
+  li.append(check.hidden ? t : check, title, meta, del);
+  if (!check.hidden) check.textContent = clock(i);
   return li;
 }
 
@@ -205,6 +213,7 @@ function boot() {
   $('sync').onclick = runSync;
   $('google-login').onclick = login;
   window.addEventListener('focus', () => { if (!$('settings').open && $('draft').hidden) $('text').focus(); refresh(); });
+  window.__TAURI__.event?.listen('synced', refresh); // background sync finished
   refresh();
 }
 

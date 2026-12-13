@@ -7,7 +7,8 @@ use fern_core::{
     set_setting, setting, Item,
 };
 use serde_json::{json, Value};
-use tauri::{AppHandle, Manager, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, WindowEvent};
+use std::time::{Duration, Instant};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 // Each command opens its own connection: SQLite handles concurrent readers/writers (WAL + busy timeout),
@@ -41,6 +42,11 @@ async fn parse_text(text: String) -> Result<Outcome, String> {
 #[tauri::command]
 async fn save_item(item: Item) -> Result<(), String> {
     blocking(move || fern_core::create(&db()?, &item).map_err(|e| e.to_string())).await
+}
+
+#[tauri::command]
+async fn set_done(id: String, done: bool) -> Result<bool, String> {
+    blocking(move || fern_core::set_done(&db()?, &id, done).map_err(|e| e.to_string())).await
 }
 
 #[tauri::command]
@@ -126,6 +132,38 @@ fn toggle(app: &AppHandle) {
     }
 }
 
+/// Keeps things current without the user pressing "sync": every few minutes, and as soon as Calendar or
+/// Reminders change on this Mac (the helper long-polls EKEventStoreChanged).
+// shortcut: each pass starts its own short-lived helper (see fern_core::sync); share one when this gets chatty.
+fn background_sync(app: AppHandle) {
+    const EVERY: Duration = Duration::from_secs(300);
+    const MIN_GAP: Duration = Duration::from_secs(15);
+    let mut helper = if cfg!(target_os = "macos") { fern_core::eventkit::find_binary().and_then(|b| fern_core::eventkit::spawn(&b).ok()) } else { None };
+    let (mut cursor, mut last) = (0u64, Instant::now() - EVERY);
+    loop {
+        let mut changed = false;
+        if let Some(h) = helper.as_mut() {
+            use fern_core::google::Http;
+            match h.http.request("GET", &format!("/v1/changes?cursor={cursor}&timeout=25"), None) {
+                Ok((200, v)) => {
+                    let now = v["cursor"].as_u64().unwrap_or(cursor);
+                    changed = now != cursor;
+                    cursor = now;
+                }
+                _ => std::thread::sleep(Duration::from_secs(25)), // helper died or is not allowed: fall back to the timer
+            }
+        } else {
+            std::thread::sleep(Duration::from_secs(25));
+        }
+        if (changed || last.elapsed() >= EVERY) && last.elapsed() >= MIN_GAP {
+            last = Instant::now();
+            if db().and_then(|c| fern_core::sync::run(&c)).is_ok() {
+                let _ = app.emit("synced", ());
+            }
+        }
+    }
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(
@@ -142,6 +180,8 @@ fn main() {
             if let Err(e) = app.global_shortcut().register("CommandOrControl+Shift+Space") {
                 eprintln!("global shortcut unavailable: {e}");
             }
+            let handle = app.handle().clone();
+            std::thread::spawn(move || background_sync(handle));
             Ok(())
         })
         // Closing hides the window so the shortcut keeps working; quit from the tray or Cmd/Ctrl+Q.
@@ -152,7 +192,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            parse_text, save_item, list_items, delete_item, get_settings, save_settings, sync_now, google_login, problems
+            parse_text, save_item, list_items, set_done, delete_item, get_settings, save_settings, sync_now, google_login, problems
         ])
         .run(tauri::generate_context!())
         .expect("error while running Fern");

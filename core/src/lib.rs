@@ -28,6 +28,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/001_init.sql"),
     include_str!("../migrations/002_settings.sql"),
     include_str!("../migrations/003_conflicts.sql"),
+    include_str!("../migrations/004_done.sql"),
 ];
 
 /// Small per-user key/value store (e.g. the id of the Sheet Fern created for this user).
@@ -91,6 +92,9 @@ pub struct Item {
     /// JSON array text
     pub tags: Option<String>,
     pub origin: String,
+    /// When a task was completed (set by the user or by Apple Reminders).
+    #[serde(default)]
+    pub done_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     pub deleted_at: Option<String>,
@@ -112,6 +116,7 @@ impl Item {
             currency: None,
             tags: None,
             origin: origin.into(),
+            done_at: None,
             created_at: now.clone(),
             updated_at: now,
             deleted_at: None,
@@ -120,7 +125,7 @@ impl Item {
 }
 
 const COLS: &str = "id, type, title, notes, start_at, end_at, all_day, due_at, amount, currency, \
-                    tags, origin, created_at, updated_at, deleted_at";
+                    tags, origin, created_at, updated_at, deleted_at, done_at";
 
 fn from_row(r: &Row) -> Result<Item> {
     Ok(Item {
@@ -139,6 +144,7 @@ fn from_row(r: &Row) -> Result<Item> {
         created_at: r.get(12)?,
         updated_at: r.get(13)?,
         deleted_at: r.get(14)?,
+        done_at: r.get(15)?,
     })
 }
 
@@ -146,10 +152,10 @@ fn from_row(r: &Row) -> Result<Item> {
 pub fn create(conn: &Connection, i: &Item) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
     tx.execute(
-        &format!("INSERT INTO items ({COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)"),
+        &format!("INSERT INTO items ({COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)"),
         params![
             i.id, i.kind, i.title, i.notes, i.start_at, i.end_at, i.all_day, i.due_at, i.amount,
-            i.currency, i.tags, i.origin, i.created_at, i.updated_at, i.deleted_at
+            i.currency, i.tags, i.origin, i.created_at, i.updated_at, i.deleted_at, i.done_at
         ],
     )?;
     outbox::enqueue(&tx, i, "create")?;
@@ -174,13 +180,13 @@ pub fn all_items(conn: &Connection) -> Result<Vec<Item>> {
 pub fn upsert_remote(conn: &Connection, i: &Item) -> Result<()> {
     conn.execute(
         &format!(
-            "INSERT INTO items ({COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15) \
+            "INSERT INTO items ({COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16) \
              ON CONFLICT(id) DO UPDATE SET type=?2, title=?3, notes=?4, start_at=?5, end_at=?6, all_day=?7, \
-             due_at=?8, amount=?9, currency=?10, tags=?11, origin=?12, created_at=?13, updated_at=?14, deleted_at=?15"
+             due_at=?8, amount=?9, currency=?10, tags=?11, origin=?12, created_at=?13, updated_at=?14, deleted_at=?15, done_at=?16"
         ),
         params![
             i.id, i.kind, i.title, i.notes, i.start_at, i.end_at, i.all_day, i.due_at, i.amount,
-            i.currency, i.tags, i.origin, i.created_at, i.updated_at, i.deleted_at
+            i.currency, i.tags, i.origin, i.created_at, i.updated_at, i.deleted_at, i.done_at
         ],
     )?;
     // The remote version wins, so any local push still queued for it is stale.
@@ -258,11 +264,11 @@ pub fn update(conn: &Connection, i: &Item) -> Result<bool> {
     let tx = conn.unchecked_transaction()?;
     let n = tx.execute(
         "UPDATE items SET type=?1, title=?2, notes=?3, start_at=?4, end_at=?5, all_day=?6, \
-         due_at=?7, amount=?8, currency=?9, tags=?10, updated_at=?11 \
-         WHERE id=?12 AND deleted_at IS NULL",
+         due_at=?7, amount=?8, currency=?9, tags=?10, done_at=?11, updated_at=?12 \
+         WHERE id=?13 AND deleted_at IS NULL",
         params![
             i.kind, i.title, i.notes, i.start_at, i.end_at, i.all_day, i.due_at, i.amount,
-            i.currency, i.tags, outbox::now(), i.id
+            i.currency, i.tags, i.done_at, outbox::now(), i.id
         ],
     )?;
     if n > 0 {
@@ -270,6 +276,13 @@ pub fn update(conn: &Connection, i: &Item) -> Result<bool> {
     }
     tx.commit()?;
     Ok(n > 0)
+}
+
+/// Marks a task done (or open again) and queues the change for Apple Reminders.
+pub fn set_done(conn: &Connection, id: &str, done: bool) -> Result<bool> {
+    let Some(mut item) = get(conn, id)? else { return Ok(false) };
+    item.done_at = done.then(outbox::now);
+    update(conn, &item)
 }
 
 /// Soft delete. Returns false if the item does not exist or is already deleted.
