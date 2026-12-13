@@ -1,9 +1,13 @@
-use chrono::DateTime;
+use chrono::{DateTime, Utc};
+use fern_core::parser::{self, AiConfig, OpenAiHttp};
 use fern_core::{create, devsync, google::{Auth, Google}, list, open, outbox, Item};
+use std::io::{BufRead, Write};
 use std::{env, error::Error, fs, path::PathBuf, process::exit};
 
 const KINDS: [&str; 5] = ["event", "task", "expense", "habit", "note"];
-const USAGE: &str = "usage: fern add [--type event|task|expense|habit|note] [--start RFC3339] [--end RFC3339] [--all-day] [--amount N] <title>
+const USAGE: &str = "usage: fern add [--yes] <text, e.g. \"พรุ่งนี้บ่ายสาม ประชุมลูกค้า 1 ชม.\">
+       fern add --type event|task|expense|habit|note [--start RFC3339] [--end RFC3339] [--all-day] [--amount N] <title>
+       fern config ai <endpoint> <model>   OpenAI-compatible server for smarter parsing (API key read from stdin, optional)
        fern list
        fern login   sign in to Google in your browser
        fern sync    push queued changes to Google";
@@ -19,7 +23,44 @@ fn rfc3339(flag: &str, v: &str) -> Result<String, Box<dyn Error>> {
     Ok(v.into())
 }
 
+/// Free text: parse it; anything uncertain is shown and needs a "y" unless --yes.
+fn add_text(path: &PathBuf, mut args: Vec<String>) -> Result<(), Box<dyn Error>> {
+    let yes = args.first().is_some_and(|a| a == "--yes");
+    if yes {
+        args.remove(0);
+    }
+    let text = args.join(" ");
+    if text.trim().is_empty() {
+        return Err(USAGE.into());
+    }
+    let db = open(path)?;
+    let now = parser::bangkok(Utc::now());
+    let out = match AiConfig::load(&db) {
+        Some(cfg) => parser::parse(&text, now, Some((&mut OpenAiHttp(cfg.key.clone()), &cfg))),
+        None => parser::parse::<OpenAiHttp>(&text, now, None),
+    };
+    let i = &out.item;
+    println!("{}  {}  {}", i.kind, i.start_at.as_deref().or(i.due_at.as_deref()).unwrap_or("-"), i.title);
+    if out.draft && !yes {
+        println!("not sure: {}", out.notes.join("; "));
+        print!("save? [y/N] ");
+        std::io::stdout().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().lock().read_line(&mut answer)?;
+        if !answer.trim().eq_ignore_ascii_case("y") {
+            println!("not saved");
+            return Ok(());
+        }
+    }
+    create(&db, i)?;
+    println!("saved");
+    Ok(())
+}
+
 fn add(path: &PathBuf, mut args: Vec<String>) -> Result<(), Box<dyn Error>> {
+    if !args.first().is_some_and(|a| a.starts_with("--") && a != "--yes") {
+        return add_text(path, args);
+    }
     let (mut kind, mut start, mut end, mut all_day, mut amount) = ("task".to_string(), None, None, false, None);
     // shortcut: flags must come before the title; M3 replaces this with the AI parser.
     while args.first().is_some_and(|a| a.starts_with("--")) {
@@ -82,6 +123,14 @@ fn run() -> Result<(), Box<dyn Error>> {
                 let when = i.start_at.or(i.due_at).unwrap_or_default();
                 println!("{:<8} {:<26} {}", i.kind, when, i.title);
             }
+        }
+        Some("config") if args.len() == 4 && args[1] == "ai" => {
+            // the key is read from stdin so it never lands in shell history or the process list
+            let mut key = String::new();
+            std::io::stdin().lock().read_line(&mut key)?;
+            let key = key.trim();
+            AiConfig::save(&open(&path)?, &args[2], &args[3], (!key.is_empty()).then_some(key))?;
+            println!("saved");
         }
         Some("login") => Auth::new()?.login()?,
         Some("sync") => sync(&path)?,

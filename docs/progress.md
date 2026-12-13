@@ -31,3 +31,10 @@
 - `fern sync` order: pull other devices -> process outbox -> push own snapshot. Needs a re-login (`fern login`) because of the new scope.
 - Fixes found in review: item timestamps now use one fixed UTC-millis format; Calendar update/delete on a device with no link use the deterministic event id (PUT, create on 404); a second device reuses the user's existing "Fern" Sheet; a permanently failed create no longer blocks later edits of the same item.
 - Not done: tombstone pruning and delta files (snapshots grow), Sheet creation race between two brand-new devices, running against real Drive.
+
+## M3 Parser
+- `fern add "<text>"` parses Thai/English free text. Dates, times, durations and amounts are resolved by deterministic code against the current Asia/Bangkok time (fixed +07:00; no DST), because LLMs are unreliable at date maths. Covered by unit tests: พรุ่งนี้, มะรืน, อีก N วัน, วัน/ศุกร์หน้า, อาทิตย์หน้า vs วันอาทิตย์, เดือนหน้า, d/m (and พ.ศ.), บ่ายสาม(ครึ่ง), บ่ายโมง, สามทุ่ม, ตีสอง, เที่ยง(คืน), เช้า/เย็น N โมง, 15:30, 3pm, plus English equivalents.
+- Without an AI endpoint it still works with simple rules (type: amount -> expense, date+time -> event, else task). With one (`fern config ai <endpoint> <model>`, any OpenAI-compatible server; key in the keychain) the LLM supplies type, title and tags; the rules' date/time win over the LLM's, which only fills gaps.
+- Uncertain parses (low confidence, invalid AI output, event without date, expense without amount) are shown as a draft and need a "y" (or `--yes`).
+- Choices to review: a bare weekday ("ศุกร์") means the coming one, and today counts; "ศุกร์หน้า" is that weekday in the next Mon-Sun week; a bare "สามโมง" is ambiguous and left to the AI/confirmation.
+- Not tested against a real LLM (replies are faked).

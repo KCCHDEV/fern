@@ -7,6 +7,7 @@ use std::path::Path;
 pub mod devsync;
 pub mod google;
 pub mod outbox;
+pub mod parser;
 
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
