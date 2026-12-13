@@ -93,6 +93,11 @@ fn wait_for_code(listener: &TcpListener, state: &str) -> Result<String, String> 
     }
 }
 
+/// True when a refresh token is stored (a sign-in happened on this device).
+pub fn signed_in() -> bool {
+    keychain_entry().and_then(|e| e.get_password()).is_ok()
+}
+
 pub struct Auth {
     client_id: String,
     client_secret: Option<String>,

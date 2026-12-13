@@ -7,7 +7,7 @@ use crate::{set_setting, setting, Item};
 use chrono::{DateTime, Datelike, Duration, FixedOffset, Months, NaiveDate, NaiveTime, TimeZone, Utc, Weekday};
 use regex::Regex;
 use rusqlite::Connection;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub const KINDS: [&str; 5] = ["event", "task", "expense", "habit", "note"];
@@ -29,7 +29,7 @@ pub struct Parsed {
     pub tags: Vec<String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 pub struct Outcome {
     pub item: Item,
     /// True when the user should confirm before anything is written.

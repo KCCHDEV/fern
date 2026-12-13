@@ -1,7 +1,6 @@
 use chrono::{DateTime, Utc};
 use fern_core::parser::{self, AiConfig, OpenAiHttp};
-use fern_core::outbox::Remote;
-use fern_core::{create, devsync, eventkit::{self, EventKit}, google::{Auth, Google}, list, open, outbox, setting, set_setting, Item};
+use fern_core::{create, google::Auth, list, open, set_setting, Item};
 use std::io::{BufRead, Write};
 use std::{env, error::Error, fs, path::PathBuf, process::exit};
 
@@ -14,12 +13,6 @@ const USAGE: &str = "usage: fern add [--yes] <text, e.g. \"พรุ่งนี
        fern list
        fern login   sign in to Google in your browser
        fern sync    sync devices and push queued changes (Google, Apple Calendar/Reminders)";
-
-fn db_path() -> PathBuf {
-    env::var_os("FERN_DB").map(PathBuf::from).unwrap_or_else(|| {
-        dirs::data_dir().unwrap_or_else(|| ".".into()).join("fern").join("fern.sqlite")
-    })
-}
 
 fn rfc3339(flag: &str, v: &str) -> Result<String, Box<dyn Error>> {
     DateTime::parse_from_rfc3339(v).map_err(|e| format!("{flag} must be RFC3339 like 2030-05-01T15:00:00+07:00: {e}"))?;
@@ -96,48 +89,16 @@ fn add(path: &PathBuf, mut args: Vec<String>) -> Result<(), Box<dyn Error>> {
 }
 
 fn sync(path: &PathBuf) -> Result<(), Box<dyn Error>> {
-    let db = open(path)?;
-    let mut google = match Auth::new() {
-        Ok(a) => Some(Google::new(a, &db)),
-        Err(e) => {
-            eprintln!("google: skipped ({e})");
-            None
-        }
-    };
-    if let Some(g) = google.as_mut() {
-        // Other devices' changes first, so stale local pushes are dropped before they go out.
-        let d = devsync::pull(&db, &mut g.http).map_err(|e| e.to_string())?;
-        println!("devices: {} new, {} updated, {} conflicts", d.added, d.updated, d.conflicts);
-    }
-    let mut helper = if cfg!(target_os = "macos") { eventkit::find_binary().map(|b| eventkit::spawn(&b)).transpose()? } else { None };
-    let mut apple = helper.as_mut().map(|h| EventKit {
-        http: &mut h.http,
-        calendar_id: setting(&db, "eventkit_calendar_id").ok().flatten(),
-        list_id: setting(&db, "eventkit_list_id").ok().flatten(),
-    });
-    let mut remotes: Vec<(&'static str, &mut dyn Remote)> = vec![];
-    if let Some(g) = google.as_mut() {
-        remotes.push(("google", g));
-    }
-    if let Some(a) = apple.as_mut() {
-        remotes.push(("eventkit", a));
-    }
-    let r = outbox::process(&db, &mut outbox::Router(remotes))?;
-    println!("pushed {}, will retry {}, failed {}", r.done, r.retried, r.failed);
-    if let Some(e) = r.auth_error {
-        return Err(e.into());
-    }
-    if let Some(g) = google.as_mut() {
-        devsync::push(&db, &mut g.http).map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    let rep = fern_core::sync::run(&open(path)?)?;
+    rep.lines.iter().for_each(|l| println!("{l}"));
+    rep.error.map_or(Ok(()), |e| Err(e.into()))
 }
 
 const CONFIG_KEYS: [&str; 4] = ["event_target", "reminders_target", "eventkit_calendar_id", "eventkit_list_id"];
 
 fn run() -> Result<(), Box<dyn Error>> {
     let mut args: Vec<String> = env::args().skip(1).collect();
-    let path = db_path();
+    let path = fern_core::default_db_path();
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }

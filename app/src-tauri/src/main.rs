@@ -1,8 +1,159 @@
 // Prevents an extra console window on Windows in release.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use fern_core::{
+    default_db_path, google, list, open,
+    parser::{self, AiConfig, OpenAiHttp, Outcome},
+    set_setting, setting, Item,
+};
+use serde_json::{json, Value};
+use tauri::{AppHandle, Manager, WindowEvent};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+
+// Each command opens its own connection: SQLite handles concurrent readers/writers (WAL + busy timeout),
+// and a long sync never blocks the list.
+fn db() -> Result<fern_core::rusqlite::Connection, String> {
+    let path = default_db_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    open(&path).map_err(|e| e.to_string())
+}
+
+/// Blocking work (network, SQLite) off the UI thread.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(f).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn parse_text(text: String) -> Result<Outcome, String> {
+    blocking(move || {
+        let conn = db()?;
+        let now = parser::bangkok(chrono::Utc::now());
+        Ok(match AiConfig::load(&conn) {
+            Some(cfg) => parser::parse(&text, now, Some((&mut OpenAiHttp(cfg.key.clone()), &cfg))),
+            None => parser::parse::<OpenAiHttp>(&text, now, None),
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn save_item(item: Item) -> Result<(), String> {
+    blocking(move || fern_core::create(&db()?, &item).map_err(|e| e.to_string())).await
+}
+
+#[tauri::command]
+async fn list_items() -> Result<Vec<Item>, String> {
+    blocking(|| list(&db()?).map_err(|e| e.to_string())).await
+}
+
+#[tauri::command]
+async fn delete_item(id: String) -> Result<bool, String> {
+    blocking(move || fern_core::delete(&db()?, &id).map_err(|e| e.to_string())).await
+}
+
+const SETTINGS: [&str; 6] = ["ai_endpoint", "ai_model", "event_target", "reminders_target", "eventkit_calendar_id", "eventkit_list_id"];
+
+#[tauri::command]
+async fn get_settings() -> Result<Value, String> {
+    blocking(|| {
+        let conn = db()?;
+        let mut out = serde_json::Map::new();
+        for k in SETTINGS {
+            out.insert(k.into(), setting(&conn, k).map_err(|e| e.to_string())?.into());
+        }
+        out.insert("google_signed_in".into(), google::signed_in().into());
+        let pending: i64 = conn.query_row("SELECT COUNT(*) FROM outbox", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+        out.insert("pending".into(), pending.into());
+        Ok(Value::Object(out))
+    })
+    .await
+}
+
+/// `key` is the AI API key; an empty string leaves the stored one alone.
+#[tauri::command]
+async fn save_settings(values: serde_json::Map<String, Value>, key: String) -> Result<(), String> {
+    blocking(move || {
+        let conn = db()?;
+        for (k, v) in &values {
+            if SETTINGS.contains(&k.as_str()) {
+                set_setting(&conn, k, v.as_str().unwrap_or("")).map_err(|e| e.to_string())?;
+            }
+        }
+        if !key.trim().is_empty() {
+            let (endpoint, model) = (setting(&conn, "ai_endpoint").ok().flatten(), setting(&conn, "ai_model").ok().flatten());
+            AiConfig::save(&conn, &endpoint.unwrap_or_default(), &model.unwrap_or_default(), Some(key.trim()))?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn sync_now() -> Result<fern_core::sync::Report, String> {
+    blocking(|| fern_core::sync::run(&db()?)).await
+}
+
+#[tauri::command]
+async fn google_login() -> Result<(), String> {
+    blocking(|| google::Auth::new()?.login()).await
+}
+
+#[tauri::command]
+async fn problems() -> Result<Vec<Value>, String> {
+    blocking(|| {
+        let conn = db()?;
+        let mut stmt = conn
+            .prepare("SELECT target, op, attempts, last_error FROM outbox WHERE last_error IS NOT NULL ORDER BY id LIMIT 20")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok(json!({ "target": r.get::<_, String>(0)?, "op": r.get::<_, String>(1)?, "attempts": r.get::<_, u32>(2)?, "error": r.get::<_, String>(3)? })))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+    })
+    .await
+}
+
+fn toggle(app: &AppHandle) {
+    let Some(w) = app.get_webview_window("main") else { return };
+    if w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false) {
+        let _ = w.hide();
+    } else {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
 fn main() {
     tauri::Builder::default()
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _, event| {
+                    if event.state() == ShortcutState::Pressed {
+                        toggle(app);
+                    }
+                })
+                .build(),
+        )
+        .setup(|app| {
+            // A taken shortcut must not stop the app: it still works from the window.
+            if let Err(e) = app.global_shortcut().register("CommandOrControl+Shift+Space") {
+                eprintln!("global shortcut unavailable: {e}");
+            }
+            Ok(())
+        })
+        // Closing hides the window so the shortcut keeps working; quit from the tray or Cmd/Ctrl+Q.
+        .on_window_event(|w, e| {
+            if let WindowEvent::CloseRequested { api, .. } = e {
+                api.prevent_close();
+                let _ = w.hide();
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            parse_text, save_item, list_items, delete_item, get_settings, save_settings, sync_now, google_login, problems
+        ])
         .run(tauri::generate_context!())
         .expect("error while running Fern");
 }

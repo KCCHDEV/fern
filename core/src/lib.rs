@@ -1,6 +1,7 @@
 //! Fern core: single source of truth (SQLite, sync, Google/Graph clients, AI parser).
 
 use serde::{Deserialize, Serialize};
+pub use rusqlite;
 use rusqlite::{params, Connection, Result, Row};
 use std::path::Path;
 
@@ -9,6 +10,14 @@ pub mod eventkit;
 pub mod google;
 pub mod outbox;
 pub mod parser;
+pub mod sync;
+
+/// `FERN_DB`, else the OS data dir (`.../fern/fern.sqlite`).
+pub fn default_db_path() -> std::path::PathBuf {
+    std::env::var_os("FERN_DB").map(Into::into).unwrap_or_else(|| {
+        dirs::data_dir().unwrap_or_else(|| ".".into()).join("fern").join("fern.sqlite")
+    })
+}
 
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -40,6 +49,8 @@ pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
 
 pub fn open(path: &Path) -> Result<Connection> {
     let mut conn = Connection::open(path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
     migrate(&mut conn)?;
     Ok(conn)
 }

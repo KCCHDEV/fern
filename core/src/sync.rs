@@ -1,0 +1,58 @@
+//! One full sync pass, shared by the CLI and the app: other devices -> push queue -> own snapshot.
+
+use crate::eventkit::{self, EventKit};
+use crate::google::{Auth, Google};
+use crate::outbox::{self, Remote, Router};
+use crate::{devsync, setting};
+use rusqlite::Connection;
+
+#[derive(Debug, Default, serde::Serialize)]
+pub struct Report {
+    pub lines: Vec<String>,
+    /// Needs the user (sign in, grant access); everything else already ran.
+    pub error: Option<String>,
+}
+
+pub fn run(db: &Connection) -> Result<Report, String> {
+    let mut rep = Report::default();
+    let mut google = match Auth::new() {
+        Ok(a) => Some(Google::new(a, db)),
+        Err(e) => {
+            rep.lines.push(format!("google: skipped ({e})"));
+            None
+        }
+    };
+    if let Some(g) = google.as_mut() {
+        // Other devices' changes first, so stale local pushes are dropped before they go out.
+        match devsync::pull(db, &mut g.http) {
+            Ok(d) => rep.lines.push(format!("devices: {} new, {} updated, {} conflicts", d.added, d.updated, d.conflicts)),
+            Err(outbox::Failure::Auth(m)) => {
+                rep.error = Some(m);
+                return Ok(rep);
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let mut helper = if cfg!(target_os = "macos") { eventkit::find_binary().map(|b| eventkit::spawn(&b)).transpose()? } else { None };
+    let mut apple = helper.as_mut().map(|h| EventKit {
+        http: &mut h.http,
+        calendar_id: setting(db, "eventkit_calendar_id").ok().flatten(),
+        list_id: setting(db, "eventkit_list_id").ok().flatten(),
+    });
+    let mut remotes: Vec<(&'static str, &mut dyn Remote)> = vec![];
+    if let Some(g) = google.as_mut() {
+        remotes.push(("google", g));
+    }
+    if let Some(a) = apple.as_mut() {
+        remotes.push(("eventkit", a));
+    }
+    let r = outbox::process(db, &mut Router(remotes)).map_err(|e| e.to_string())?;
+    rep.lines.push(format!("pushed {}, will retry {}, failed {}", r.done, r.retried, r.failed));
+    if r.auth_error.is_some() {
+        rep.error = r.auth_error;
+    }
+    if let (Some(g), None) = (google.as_mut(), &rep.error) {
+        devsync::push(db, &mut g.http).map_err(|e| e.to_string())?;
+    }
+    Ok(rep)
+}

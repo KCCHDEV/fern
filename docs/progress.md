@@ -46,3 +46,10 @@
 - **Not verified (needs a human at the Mac):** the macOS permission prompt and real reads/writes in Calendar/Reminders. Swift unit tests exist (HTTP parser, dates) but only run in CI/with full Xcode.
 - Not done: Contacts endpoint (documented as later), helper bundling/signing for release, writing to Google calendars via EventKit is intentionally blocked by rule 2 (core must choose Google for those). Recurring events: only that occurrence is edited. Reminder due dates keep 00:00.
 - Change notifications: the helper exposes them (`/v1/changes`); core consumes them in M7.
+
+## M5 Tauri app
+- One window (`app/ui`, plain HTML/CSS/JS, no bundler): input line on top, list grouped overdue / today / tomorrow / dates / undated, delete per row, a draft card for uncertain parses (edit type/title, then save), and a settings dialog (Google sign-in + sync + stuck-queue errors, AI endpoint/model/key, Apple targets on Mac). Global shortcut `Cmd/Ctrl+Shift+Space` toggles the window; closing the window hides it.
+- Backend commands call `fern-core` directly (`parse_text`, `save_item`, `list_items`, `delete_item`, `get/save_settings`, `sync_now`, `google_login`, `problems`); `fern sync` and the app share `fern_core::sync::run`. Each command opens its own SQLite connection (WAL + 5s busy timeout).
+- Item text is rendered with `textContent` only (items can arrive from other devices).
+- Verified: the app starts and stays up; the UI was exercised in a browser with a mocked backend (add, draft, delete, settings, grouping, an HTML-looking title stays text). **Not verified:** the real window/hotkey interaction, Google login from the app, dark mode (not built), fonts (system fallbacks until IBM Plex Sans Thai / Anuphan are bundled).
+- Not done: editing an existing item, past events/expenses history view, calendar/list pickers (Apple targets use the system defaults; ids can be set with `fern config set`).
