@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>NSCalendarsFullAccessUsageDescription</key><string>Fern adds and updates your events in Calendar.</string>
+  <key>NSCalendarsUsageDescription</key><string>Fern adds and updates your events in Calendar.</string>
+  <key>NSRemindersFullAccessUsageDescription</key><string>Fern adds and updates your tasks in Reminders.</string>
+  <key>NSRemindersUsageDescription</key><string>Fern adds and updates your tasks in Reminders.</string>
+</dict></plist>

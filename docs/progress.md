@@ -77,3 +77,6 @@
 - Google-imported events now get the same item id on every device (a Fern-made event: its own id; any other: a UUID v5 of calendar + Google id), so device sync cannot duplicate them.
 - A Google login problem (or no Google sign-in at all) no longer stops Apple sync, and an auth failure blocks only its own target in an outbox run.
 - Known limit: two Macs sharing iCloud each import the same Apple events with different ids (EventKit has a stable `externalId`, not used yet), so device sync can show duplicates of Apple-origin items.
+- Updates/deletes now follow the item's existing link (rule 2/3); settings only choose where new items go.
+- Google sign-in: Windows opens the browser via rundll32; waiting for the browser gives up after 5 minutes.
+- Tauri capability `core:default` added (needed for the `synced` event listener) and the app's Info.plist carries the Calendar/Reminders usage strings in case macOS attributes the helper's permission request to the parent app. **Both untested in the real window**; only the shipped `.app` shows which process the prompt names.
