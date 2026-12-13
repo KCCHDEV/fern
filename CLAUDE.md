@@ -33,7 +33,9 @@ docs/          Design notes, API contract between core and mac-helper
    - EventKit: listen to `EKEventStoreChanged`, diff, report to `core`
    - Google Calendar: incremental sync with `syncToken`
    - Conflict rule (v1): last-write-wins by `updated_at`, log every conflict.
-6. **Secrets** (OAuth refresh tokens, helper token) live in the OS keychain (`keyring` crate on Rust side). Never in the repo, never in SQLite, never in logs.
+6. **Cross-device sync (user decision, M2.6).** Devices of one user sync through that user's own Google Drive `appDataFolder` (scope `drive.appdata`), not through any Fern server or Firebase. Each device writes only its own `device-<id>.json` snapshot (items incl. tombstones, plus links) and merges the others' files by last-write-wins. Items applied from another device must **not** enter the outbox: the originating device pushes to Calendar/Sheets. Details in `docs/sync-design.md`.
+7. **Public app.** Users never create a Google Cloud project or set env vars: one OAuth client is baked into the build, each user signs in with their own account, and their tokens and data stay on their devices and in their own Google account. Keep scopes minimal (`calendar.events`, `drive.file`, `drive.appdata`).
+8. **Secrets** (OAuth refresh tokens, helper token) live in the OS keychain (`keyring` crate on Rust side). Never in the repo, never in SQLite, never in logs.
 
 ## Data model (draft — refine in M1)
 
