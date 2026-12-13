@@ -67,23 +67,28 @@ pub fn parse_event(v: &Value) -> Option<Change> {
     })
 }
 
-/// Fern writes events with the item id (hex) as the Google id, so that maps straight back.
-fn item_for(conn: &Connection, gid: &str) -> rusqlite::Result<Option<String>> {
+/// The same Google event must get the same item id on every device, or device sync would end up with
+/// one copy per device. Events Fern wrote carry the item id (hex) as their Google id; any other event gets
+/// a stable id derived from its calendar and Google id.
+fn derive_id(cal: &str, gid: &str) -> String {
+    match uuid::Uuid::parse_str(gid) {
+        Ok(u) if gid.len() == 32 => u.to_string(),
+        _ => uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, format!("google-calendar:{cal}:{gid}").as_bytes()).to_string(),
+    }
+}
+
+fn item_for(conn: &Connection, cal: &str, gid: &str) -> rusqlite::Result<Option<String>> {
     if let Some(id) = conn
         .query_row("SELECT item_id FROM links WHERE target=?1 AND external_id=?2", [TARGET, gid], |r| r.get(0))
         .optional()?
     {
         return Ok(Some(id));
     }
-    let hyphenated = uuid::Uuid::parse_str(gid).ok().filter(|_| gid.len() == 32).map(|u| u.to_string());
-    match hyphenated {
-        Some(id) => conn.query_row("SELECT id FROM items WHERE id=?1", [&id], |r| r.get(0)).optional(),
-        None => Ok(None),
-    }
+    conn.query_row("SELECT id FROM items WHERE id=?1", [derive_id(cal, gid)], |r| r.get(0)).optional()
 }
 
 fn apply(conn: &Connection, cal: &str, c: &Change, last_sync: Option<&str>, stats: &mut Stats) -> Result<(), Failure> {
-    let existing = item_for(conn, &c.gid).map_err(db)?;
+    let existing = item_for(conn, cal, &c.gid).map_err(db)?;
     let linked_etag: Option<String> = conn
         .query_row("SELECT etag FROM links WHERE target=?1 AND external_id=?2", [TARGET, &c.gid], |r| r.get(0))
         .optional()
@@ -97,7 +102,7 @@ fn apply(conn: &Connection, cal: &str, c: &Change, last_sync: Option<&str>, stat
         None if c.cancelled => return Ok(()), // deleted before we ever saw it
         None => {
             let mut i = Item::new("event", &c.title, "google");
-            i.id = uuid::Uuid::now_v7().to_string();
+            i.id = derive_id(cal, &c.gid);
             i
         }
     };
@@ -301,6 +306,30 @@ mod tests {
         pull(&db, &mut fake(vec![page(vec![older])]), "primary").ok().unwrap();
         assert_eq!(get(&db, &it.id).unwrap().unwrap().title, "local");
         assert_eq!(outbox_rows(&db), 1); // still going out
+    }
+
+    #[test]
+    fn two_devices_pulling_the_same_event_end_up_with_one_item_after_device_sync() {
+        let (a, b) = (open_in_memory().unwrap(), open_in_memory().unwrap());
+        for db in [&a, &b] {
+            pull(db, &mut fake(vec![page(vec![ev("not-made-by-fern", "dentist", "2030-04-01T00:00:00.000Z")])]), "primary").ok().unwrap();
+        }
+        let (ia, ib) = (list(&a).unwrap(), list(&b).unwrap());
+        assert_eq!(ia[0].id, ib[0].id);
+        let snap = crate::devsync::export(&a, "device-a").ok().unwrap();
+        crate::devsync::merge(&b, &snap, "device-b", None).ok().unwrap();
+        assert_eq!(list(&b).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_event_that_arrived_by_device_sync_is_not_imported_again() {
+        let (a, b) = (open_in_memory().unwrap(), open_in_memory().unwrap());
+        pull(&a, &mut fake(vec![page(vec![ev("g9", "dentist", "2030-04-01T00:00:00.000Z")])]), "primary").ok().unwrap();
+        let snap = crate::devsync::export(&a, "device-a").ok().unwrap();
+        crate::devsync::merge(&b, &snap, "device-b", None).ok().unwrap(); // links travel too, but even without them:
+        b.execute("DELETE FROM links", []).unwrap();
+        pull(&b, &mut fake(vec![page(vec![ev("g9", "dentist", "2030-04-01T00:00:00.000Z")])]), "primary").ok().unwrap();
+        assert_eq!(list(&b).unwrap().len(), 1);
     }
 
     #[test]

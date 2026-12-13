@@ -72,3 +72,8 @@
 - **Not verified:** CI and the release workflow have never run (nothing is pushed yet); Windows has never been built or run (no Windows machine here); the tray was only checked to start without errors.
 - **Needs the project owner:** Apple Developer ID signing + notarization for the Mac app and helper (entitlements file is ready), Windows code signing, Google OAuth verification, and the two repository secrets.
 - M6 (WidgetKit widget + App Intents) is **not started**: it needs full Xcode, which is not installed on this machine.
+
+## Review fixes (after M8)
+- Google-imported events now get the same item id on every device (a Fern-made event: its own id; any other: a UUID v5 of calendar + Google id), so device sync cannot duplicate them.
+- A Google login problem (or no Google sign-in at all) no longer stops Apple sync, and an auth failure blocks only its own target in an outbox run.
+- Known limit: two Macs sharing iCloud each import the same Apple events with different ids (EventKit has a stable `externalId`, not used yet), so device sync can show duplicates of Apple-origin items.
