@@ -1,10 +1,10 @@
 //! Fern core: single source of truth (SQLite, sync, Google/Graph clients, AI parser).
 
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use rusqlite::{params, Connection, Result, Row};
 use std::path::Path;
 
+pub mod devsync;
 pub mod google;
 pub mod outbox;
 
@@ -15,6 +15,7 @@ pub fn version() -> &'static str {
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/001_init.sql"),
     include_str!("../migrations/002_settings.sql"),
+    include_str!("../migrations/003_conflicts.sql"),
 ];
 
 /// Small per-user key/value store (e.g. the id of the Sheet Fern created for this user).
@@ -83,7 +84,7 @@ pub struct Item {
 
 impl Item {
     pub fn new(kind: &str, title: &str, origin: &str) -> Item {
-        let now = Utc::now().to_rfc3339();
+        let now = outbox::now();
         Item {
             id: uuid::Uuid::now_v7().to_string(),
             kind: kind.into(),
@@ -141,6 +142,51 @@ pub fn create(conn: &Connection, i: &Item) -> Result<()> {
     tx.commit()
 }
 
+/// Includes deleted items (tombstones): sync needs them.
+pub fn get_any(conn: &Connection, id: &str) -> Result<Option<Item>> {
+    let sql = format!("SELECT {COLS} FROM items WHERE id = ?1");
+    conn.query_row(&sql, [id], from_row).map(Some).or_else(|e| match e {
+        rusqlite::Error::QueryReturnedNoRows => Ok(None),
+        e => Err(e),
+    })
+}
+
+pub fn all_items(conn: &Connection) -> Result<Vec<Item>> {
+    conn.prepare(&format!("SELECT {COLS} FROM items ORDER BY id"))?.query_map([], from_row)?.collect()
+}
+
+/// Stores an item that came from elsewhere (another device, Google, EventKit) exactly as it is:
+/// keeps its `updated_at` and never queues a push.
+pub fn upsert_remote(conn: &Connection, i: &Item) -> Result<()> {
+    conn.execute(
+        &format!(
+            "INSERT INTO items ({COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15) \
+             ON CONFLICT(id) DO UPDATE SET type=?2, title=?3, notes=?4, start_at=?5, end_at=?6, all_day=?7, \
+             due_at=?8, amount=?9, currency=?10, tags=?11, origin=?12, created_at=?13, updated_at=?14, deleted_at=?15"
+        ),
+        params![
+            i.id, i.kind, i.title, i.notes, i.start_at, i.end_at, i.all_day, i.due_at, i.amount,
+            i.currency, i.tags, i.origin, i.created_at, i.updated_at, i.deleted_at
+        ],
+    )?;
+    // The remote version wins, so any local push still queued for it is stale.
+    conn.execute("DELETE FROM outbox WHERE item_id=?1", [&i.id])?;
+    Ok(())
+}
+
+/// Rule 5: every conflict is logged.
+pub fn log_conflict(conn: &Connection, source: &str, loser: &Item, winner: &Item) -> Result<()> {
+    conn.execute(
+        "INSERT INTO conflicts (item_id, at, source, loser, winner) VALUES (?1,?2,?3,?4,?5)",
+        params![
+            loser.id, outbox::now(), source,
+            serde_json::to_string(loser).expect("item serializes"),
+            serde_json::to_string(winner).expect("item serializes")
+        ],
+    )?;
+    Ok(())
+}
+
 /// Deleted items are hidden: they stay in the table so sync can push the delete.
 pub fn get(conn: &Connection, id: &str) -> Result<Option<Item>> {
     let sql = format!("SELECT {COLS} FROM items WHERE id = ?1 AND deleted_at IS NULL");
@@ -167,7 +213,7 @@ pub fn update(conn: &Connection, i: &Item) -> Result<bool> {
          WHERE id=?12 AND deleted_at IS NULL",
         params![
             i.kind, i.title, i.notes, i.start_at, i.end_at, i.all_day, i.due_at, i.amount,
-            i.currency, i.tags, Utc::now().to_rfc3339(), i.id
+            i.currency, i.tags, outbox::now(), i.id
         ],
     )?;
     if n > 0 {
@@ -181,7 +227,7 @@ pub fn update(conn: &Connection, i: &Item) -> Result<bool> {
 pub fn delete(conn: &Connection, id: &str) -> Result<bool> {
     let tx = conn.unchecked_transaction()?;
     let Some(item) = get(&tx, id)? else { return Ok(false) };
-    let now = Utc::now().to_rfc3339();
+    let now = outbox::now();
     tx.execute("UPDATE items SET deleted_at=?1, updated_at=?1 WHERE id=?2", params![now, id])?;
     outbox::enqueue(&tx, &item, "delete")?;
     tx.commit()?;

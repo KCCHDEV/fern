@@ -47,6 +47,13 @@ pub enum Failure {
     Auth(String),
 }
 
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let (Failure::Retry(m) | Failure::Permanent(m) | Failure::Auth(m)) = self;
+        f.write_str(m)
+    }
+}
+
 pub trait Remote {
     /// Returns the link to store (create/update) or None (delete).
     fn push(&mut self, e: &Entry, link: Option<&Link>) -> std::result::Result<Option<Link>, Failure>;
@@ -62,6 +69,8 @@ pub fn enqueue(conn: &Connection, item: &Item, op: &str) -> Result<()> {
                 continue;
             }
         }
+        // A create that failed for good would block the lane forever; a new edit gets a fresh start.
+        conn.execute("DELETE FROM outbox WHERE item_id=?1 AND target=?2 AND attempts>=?3", params![item.id, target, MAX_ATTEMPTS])?;
         conn.execute(
             "INSERT INTO outbox (item_id, target, op, payload) VALUES (?1,?2,?3,?4)",
             params![item.id, target, op, serde_json::to_string(item).expect("item serializes")],
@@ -258,6 +267,20 @@ mod tests {
         assert_eq!(process(&db, &mut fake).unwrap().failed, 1);
         assert_eq!(process(&db, &mut fake).unwrap(), Report::default());
         assert_eq!(count(&db), 1);
+    }
+
+    #[test]
+    fn a_new_edit_unblocks_a_lane_whose_create_failed_for_good() {
+        let db = open_in_memory().unwrap();
+        let mut ev = event("no time yet");
+        create(&db, &ev).unwrap();
+        let mut fake = Fake::default();
+        fake.script.push_back(Err(Failure::Permanent("needs start".into())));
+        process(&db, &mut fake).unwrap();
+        ev.title = "now with time".into();
+        update(&db, &ev).unwrap();
+        assert_eq!(process(&db, &mut fake).unwrap().done, 1);
+        assert_eq!(fake.calls.last().unwrap(), "update:now with time");
     }
 
     #[test]

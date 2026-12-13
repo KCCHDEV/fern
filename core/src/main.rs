@@ -1,5 +1,5 @@
 use chrono::DateTime;
-use fern_core::{create, google::{Auth, Google}, list, open, outbox, Item};
+use fern_core::{create, devsync, google::{Auth, Google}, list, open, outbox, Item};
 use std::{env, error::Error, fs, path::PathBuf, process::exit};
 
 const KINDS: [&str; 5] = ["event", "task", "expense", "habit", "note"];
@@ -54,11 +54,15 @@ fn add(path: &PathBuf, mut args: Vec<String>) -> Result<(), Box<dyn Error>> {
 fn sync(path: &PathBuf) -> Result<(), Box<dyn Error>> {
     let db = open(path)?;
     let mut google = Google::new(Auth::new()?, &db);
+    // Other devices' changes first, so stale local pushes are dropped before they go out.
+    let d = devsync::pull(&db, &mut google.http).map_err(|e| e.to_string())?;
+    println!("devices: {} new, {} updated, {} conflicts", d.added, d.updated, d.conflicts);
     let r = outbox::process(&db, &mut google)?;
-    println!("synced {}, will retry {}, failed {}", r.done, r.retried, r.failed);
+    println!("google: synced {}, will retry {}, failed {}", r.done, r.retried, r.failed);
     if let Some(e) = r.auth_error {
         return Err(e.into());
     }
+    devsync::push(&db, &mut google.http).map_err(|e| e.to_string())?;
     Ok(())
 }
 

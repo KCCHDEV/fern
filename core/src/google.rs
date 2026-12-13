@@ -16,9 +16,11 @@ use url::Url;
 
 // Least privilege, so Google's verification stays small and users see few permissions.
 // drive.file: only files Fern itself created (its log Sheet), never the user's other files.
+// drive.appdata: Fern's hidden app folder, used to sync the user's devices (docs/sync-design.md).
 // Add Tasks etc. later with incremental consent instead of asking for it now.
 const SCOPES: &str = "https://www.googleapis.com/auth/calendar.events \
-                      https://www.googleapis.com/auth/drive.file";
+                      https://www.googleapis.com/auth/drive.file \
+                      https://www.googleapis.com/auth/drive.appdata";
 // Public-app client, baked in at build time (Google treats a desktop client's secret as non-secret,
 // but it stays out of the repo). Env vars at run time override it for development.
 const BUILT_IN_CLIENT_ID: Option<&str> = option_env!("FERN_GOOGLE_CLIENT_ID");
@@ -270,37 +272,37 @@ impl<H: Http> Google<'_, H> {
     fn calendar(&mut self, e: &Entry, link: Option<&Link>) -> Result<Option<Link>, Failure> {
         let item = snapshot(e);
         let cal = self.calendar_id.clone();
+        // The item id is the event id, so a device without a link can still reach the same event
+        // and a retry after "created but link not saved" gets 409 instead of a duplicate.
+        let id = uuid::Uuid::parse_str(&item.id).map_err(|e| Failure::Permanent(e.to_string()))?.simple().to_string();
+        let ext = link.map_or(id.clone(), |l| l.external_id.clone());
         let make = |id: &str, etag: Option<String>| Link { container_id: Some(cal.clone()), external_id: id.into(), etag };
-        match (e.op.as_str(), link) {
-            ("delete", None) => Ok(None),
-            ("delete", Some(l)) => {
-                let url = api_url("https://www.googleapis.com/calendar/v3/calendars", &[&cal, "events", &l.external_id]);
-                match self.http.request("DELETE", &url, None)? {
-                    (200..=299 | 404 | 410, _) => Ok(None), // already gone is fine
-                    (c, b) => Err(classify(c, &b)),
-                }
-            }
-            ("update", Some(l)) => {
-                let url = api_url("https://www.googleapis.com/calendar/v3/calendars", &[&cal, "events", &l.external_id]);
-                match self.http.request("PUT", &url, Some(&event_body(&item)?))? {
-                    (200..=299, b) => Ok(Some(make(&l.external_id, b["etag"].as_str().map(String::from)))),
-                    (404 | 410, _) => Err(Failure::Permanent("event was deleted on Google".into())),
-                    (c, b) => Err(classify(c, &b)),
-                }
-            }
-            // create, or an update whose create never got a link
-            _ => {
-                // The item id is the event id, so a retry after "created but link not saved" gets 409, not a duplicate.
-                let id = uuid::Uuid::parse_str(&item.id).map_err(|e| Failure::Permanent(e.to_string()))?.simple().to_string();
-                let mut body = event_body(&item)?;
-                body["id"] = id.clone().into();
-                let url = api_url("https://www.googleapis.com/calendar/v3/calendars", &[&cal, "events"]);
-                match self.http.request("POST", &url, Some(&body))? {
-                    (200..=299, b) => Ok(Some(make(&id, b["etag"].as_str().map(String::from)))),
-                    (409, _) => Ok(Some(make(&id, None))),
-                    (c, b) => Err(classify(c, &b)),
-                }
-            }
+        let base = "https://www.googleapis.com/calendar/v3/calendars";
+        let event_url = api_url(base, &[&cal, "events", &ext]);
+        match e.op.as_str() {
+            "delete" => match self.http.request("DELETE", &event_url, None)? {
+                (200..=299 | 404 | 410, _) => Ok(None), // already gone is fine
+                (c, b) => Err(classify(c, &b)),
+            },
+            "update" => match self.http.request("PUT", &event_url, Some(&event_body(&item)?))? {
+                (200..=299, b) => Ok(Some(make(&ext, b["etag"].as_str().map(String::from)))),
+                (404 | 410, _) if link.is_some() => Err(Failure::Permanent("event was deleted on Google".into())),
+                (404 | 410, _) => self.create_event(&item, &id, &cal), // never reached Google yet
+                (c, b) => Err(classify(c, &b)),
+            },
+            _ => self.create_event(&item, &id, &cal),
+        }
+    }
+
+    fn create_event(&mut self, item: &Item, id: &str, cal: &str) -> Result<Option<Link>, Failure> {
+        let mut body = event_body(item)?;
+        body["id"] = id.into();
+        let url = api_url("https://www.googleapis.com/calendar/v3/calendars", &[cal, "events"]);
+        let link = |etag| Link { container_id: Some(cal.into()), external_id: id.into(), etag };
+        match self.http.request("POST", &url, Some(&body))? {
+            (200..=299, b) => Ok(Some(link(b["etag"].as_str().map(String::from)))),
+            (409, _) => Ok(Some(link(None))),
+            (c, b) => Err(classify(c, &b)),
         }
     }
 
@@ -310,12 +312,25 @@ impl<H: Http> Google<'_, H> {
         if let Some(id) = setting(self.db, "google_sheet_id").map_err(db_err)? {
             return Ok(id);
         }
+        // Another device of this user may have created it already: reuse the oldest one.
+        let mut q = Url::parse("https://www.googleapis.com/drive/v3/files").unwrap();
+        q.query_pairs_mut()
+            .append_pair("q", "name='Fern' and mimeType='application/vnd.google-apps.spreadsheet' and trashed=false")
+            .append_pair("orderBy", "createdTime")
+            .append_pair("pageSize", "1")
+            .append_pair("fields", "files(id)");
+        if let (200..=299, b) = self.http.request("GET", q.as_str(), None)? {
+            if let Some(id) = b["files"][0]["id"].as_str() {
+                set_setting(self.db, "google_sheet_id", id).map_err(db_err)?;
+                return Ok(id.into());
+            }
+        }
         let body = serde_json::json!({ "properties": { "title": "Fern" } });
         let id = match self.http.request("POST", "https://sheets.googleapis.com/v4/spreadsheets", Some(&body))? {
             (200..=299, b) => b["spreadsheetId"].as_str().map(String::from).ok_or_else(|| Failure::Retry("no spreadsheetId".into()))?,
             (c, b) => return Err(classify(c, &b)),
         };
-        // shortcut: a crash between creating the Sheet and saving its id leaves one orphan Sheet.
+        // shortcut: two devices creating at the very same moment, or a crash before saving the id, can leave a spare Sheet.
         set_setting(self.db, "google_sheet_id", &id).map_err(db_err)?;
         let header = ["When", "Type", "Title", "Amount", "Currency", "Tags", "Notes", "Item id"].map(String::from);
         let _ = self.append(&id, &header); // cosmetic: rows still work without a header
@@ -504,15 +519,38 @@ mod tests {
     fn first_sheet_write_creates_the_users_own_sheet_once() {
         let it = Item::new("expense", "x", "t");
         let created = serde_json::json!({"spreadsheetId": "NEW"});
-        let mut gg = g(vec![(200, created)]);
+        let mut gg = g(vec![(200, serde_json::json!({"files": []})), (200, created)]);
         gg.db.execute("DELETE FROM settings", []).unwrap();
         gg.push(&entry(&it, "google_sheets", "create"), None).ok().unwrap();
         let urls: Vec<_> = gg.http.calls.iter().map(|c| c.1.as_str()).collect();
-        assert_eq!(urls[0], "https://sheets.googleapis.com/v4/spreadsheets");
-        assert!(urls[1].contains("/spreadsheets/NEW/values/") && urls[2].contains("/spreadsheets/NEW/values/")); // header, row
+        assert!(urls[0].contains("drive/v3/files")); // looked for an existing Sheet first
+        assert_eq!(urls[1], "https://sheets.googleapis.com/v4/spreadsheets");
+        assert!(urls[2].contains("/spreadsheets/NEW/values/") && urls[3].contains("/spreadsheets/NEW/values/")); // header, row
         assert_eq!(setting(gg.db, "google_sheet_id").unwrap().as_deref(), Some("NEW"));
         gg.push(&entry(&it, "google_sheets", "create"), None).ok().unwrap();
-        assert_eq!(gg.http.calls.len(), 4); // second row reuses the saved sheet: no new create
+        assert_eq!(gg.http.calls.len(), 5); // second row reuses the saved sheet: no new create
+    }
+
+    #[test]
+    fn second_device_reuses_the_existing_sheet() {
+        let it = Item::new("expense", "x", "t");
+        let mut gg = g(vec![(200, serde_json::json!({"files": [{"id": "OLD"}]}))]);
+        gg.db.execute("DELETE FROM settings", []).unwrap();
+        gg.push(&entry(&it, "google_sheets", "create"), None).ok().unwrap();
+        assert_eq!(setting(gg.db, "google_sheet_id").unwrap().as_deref(), Some("OLD"));
+        assert!(gg.http.calls.iter().all(|c| c.1 != "https://sheets.googleapis.com/v4/spreadsheets")); // no create
+    }
+
+    #[test]
+    fn editing_an_event_from_another_device_puts_by_id_and_creates_only_on_404() {
+        let it = timed("meet");
+        let mut gg = g(vec![]);
+        gg.push(&entry(&it, "google_calendar", "update"), None).ok().unwrap();
+        assert!(gg.http.calls[0].1.ends_with(&format!("/events/{}", it.id.replace('-', ""))));
+        assert_eq!(gg.http.calls.len(), 1);
+        let mut gg = g(vec![(404, serde_json::json!({}))]);
+        gg.push(&entry(&it, "google_calendar", "update"), None).ok().unwrap();
+        assert_eq!((gg.http.calls[0].0.as_str(), gg.http.calls[1].0.as_str()), ("PUT", "POST"));
     }
 
     /// Touches the real OS keychain, so it never runs in CI: `cargo test -- --ignored keychain`.

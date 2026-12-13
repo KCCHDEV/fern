@@ -25,3 +25,9 @@
 - CLI: `fern login`, `fern sync`, and `fern add` flags `--start --end --all-day --amount` (temporary until the M3 parser).
 - Tested offline against fake HTTP/remote. **Not yet run against real Google**: needs the project's OAuth client built in.
 - Known issue from M1: `list()` sorts `start_at` (with `+07:00`) and `created_at` (UTC) as strings, so order can be wrong across offsets. Fix by normalising to UTC when M5 needs the list.
+
+## M2.6 Cross-device sync
+- `devsync`: each device writes only its own `fern-device-<id>.json` to the user's Drive appDataFolder (`drive.appdata` scope) and merges the others' by last-write-wins (parsed `updated_at`, tie -> larger device id). Conflicts go to the `conflicts` table. Applying a remote item never enqueues pushes and drops that item's stale outbox rows. Links are shared so any device can edit an event.
+- `fern sync` order: pull other devices -> process outbox -> push own snapshot. Needs a re-login (`fern login`) because of the new scope.
+- Fixes found in review: item timestamps now use one fixed UTC-millis format; Calendar update/delete on a device with no link use the deterministic event id (PUT, create on 404); a second device reuses the user's existing "Fern" Sheet; a permanently failed create no longer blocks later edits of the same item.
+- Not done: tombstone pruning and delta files (snapshots grow), Sheet creation race between two brand-new devices, running against real Drive.
