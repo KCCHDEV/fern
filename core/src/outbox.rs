@@ -13,11 +13,30 @@ pub fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-/// Where an item is pushed. event -> Google Calendar (default) or Apple Calendar; task -> Apple
-/// Reminders when enabled; expense/habit -> Sheets (append-only log, create only).
-/// Per-device settings: `event_target` = google|eventkit, `reminders_target` = eventkit|off.
-fn targets(conn: &Connection, kind: &str, op: &str) -> Result<Vec<&'static str>> {
-    Ok(match (kind, op) {
+/// Where an item is pushed. An item that already lives somewhere keeps being updated there (sync rule 3:
+/// same object, no copies); settings only decide where a *new* item goes.
+/// Settings, per device: `event_target` = google|eventkit, `reminders_target` = eventkit|off.
+/// expense/habit -> Sheets (append-only log, create only).
+fn targets(conn: &Connection, item: &Item, op: &str) -> Result<Vec<&'static str>> {
+    const EVENT: [&str; 2] = ["google_calendar", "eventkit_event"];
+    const TASK: [&str; 1] = ["eventkit_reminder"];
+    let homes: &[&'static str] = match item.kind.as_str() {
+        "event" => &EVENT,
+        "task" => &TASK,
+        _ => &[],
+    };
+    if op != "create" {
+        let mut current = vec![];
+        for t in homes {
+            if link(conn, &item.id, t)?.is_some() {
+                current.push(*t);
+            }
+        }
+        if !current.is_empty() {
+            return Ok(current);
+        }
+    }
+    Ok(match (item.kind.as_str(), op) {
         ("event", _) if setting(conn, "event_target")?.as_deref() == Some("eventkit") => vec!["eventkit_event"],
         ("event", _) => vec!["google_calendar"],
         ("task", _) if setting(conn, "reminders_target")?.as_deref() == Some("eventkit") => vec!["eventkit_reminder"],
@@ -69,7 +88,7 @@ pub trait Remote {
 
 /// Call inside the same transaction as the item write, so a change is never lost.
 pub fn enqueue(conn: &Connection, item: &Item, op: &str) -> Result<()> {
-    for target in targets(conn, &item.kind, op)? {
+    for target in targets(conn, item, op)? {
         if op == "delete" {
             // Superseded: drop the lane's pending work; only tell the remote if it ever got the item.
             conn.execute("DELETE FROM outbox WHERE item_id=?1 AND target=?2", params![item.id, target])?;
@@ -403,6 +422,33 @@ mod tests {
         let mut g = OnlyGoogle;
         let r = process(&db, &mut Router(vec![("google", &mut g)])).unwrap();
         assert_eq!((r, count(&db)), (Report::default(), 2)); // still queued for when the helper is there
+    }
+
+    #[test]
+    fn an_item_keeps_being_updated_where_it_already_lives() {
+        let db = open_in_memory().unwrap();
+        crate::set_setting(&db, "event_target", "eventkit").unwrap();
+        // imported from Google (linked there) while this Mac is set to write new events to Apple Calendar
+        let mut from_google = event("dentist");
+        from_google.origin = "google".into();
+        crate::upsert_remote(&db, &from_google).unwrap();
+        db.execute("INSERT INTO links (item_id,target,external_id) VALUES (?1,'google_calendar','g1')", [&from_google.id]).unwrap();
+        from_google.title = "dentist 2".into();
+        update(&db, &from_google).unwrap();
+        // created here (new events go to Apple), then the setting flips back to Google
+        let mine = event("lunch");
+        create(&db, &mine).unwrap();
+        db.execute("DELETE FROM outbox WHERE item_id=?1", [&mine.id]).unwrap();
+        db.execute("INSERT INTO links (item_id,target,external_id) VALUES (?1,'eventkit_event','a1')", [&mine.id]).unwrap();
+        crate::set_setting(&db, "event_target", "google").unwrap();
+        let mut edited = mine.clone();
+        edited.title = "lunch 2".into();
+        update(&db, &edited).unwrap();
+        delete(&db, &mine.id).unwrap();
+        let rows: Vec<(String, String)> = db
+            .prepare("SELECT target, op FROM outbox ORDER BY id").unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
+        assert_eq!(rows, [("google_calendar".into(), "update".into()), ("eventkit_event".into(), "delete".into())]);
     }
 
     #[test]
