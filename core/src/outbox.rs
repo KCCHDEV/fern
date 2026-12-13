@@ -37,6 +37,7 @@ pub struct Entry {
     pub attempts: u32,
 }
 
+#[derive(Debug)]
 pub enum Failure {
     /// Transient: retry with backoff.
     Retry(String),

@@ -1,6 +1,8 @@
 //! Google OAuth (desktop loopback + PKCE) and API clients. Tokens live in the OS keychain only.
 
-use crate::outbox::Failure;
+use crate::outbox::{snapshot, Entry, Failure, Link, Remote};
+use crate::Item;
+use chrono::{DateTime, Duration as Span, NaiveDate};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -174,6 +176,171 @@ impl Auth {
     }
 }
 
+/// One HTTP call to a Google API; a trait so tests can run without the network.
+pub trait Http {
+    /// Non-2xx responses are returned, not errors; Err is for transport/auth problems.
+    fn request(&mut self, method: &str, url: &str, body: Option<&Value>) -> Result<(u16, Value), Failure>;
+}
+
+/// Real HTTP with bearer auth; refreshes the token once on 401.
+pub struct Live(pub Auth);
+
+impl Http for Live {
+    fn request(&mut self, method: &str, url: &str, body: Option<&Value>) -> Result<(u16, Value), Failure> {
+        let mut force = false;
+        loop {
+            let req = ureq::request(method, url).set("Authorization", &format!("Bearer {}", self.0.token(force)?));
+            let res = match body {
+                Some(b) => req.send_json(b),
+                None => req.call(),
+            };
+            match res {
+                Ok(r) => return Ok((r.status(), r.into_json().unwrap_or(Value::Null))),
+                Err(ureq::Error::Status(401, _)) if !force => force = true,
+                Err(ureq::Error::Status(code, r)) => return Ok((code, r.into_json().unwrap_or(Value::Null))),
+                Err(e) => return Err(Failure::Retry(e.to_string())),
+            }
+        }
+    }
+}
+
+pub struct Google<H: Http> {
+    pub http: H,
+    pub calendar_id: String,
+    pub sheet_id: Option<String>,
+}
+
+impl Google<Live> {
+    pub fn from_env(auth: Auth) -> Self {
+        Google {
+            http: Live(auth),
+            calendar_id: std::env::var("FERN_GOOGLE_CALENDAR_ID").unwrap_or_else(|_| "primary".into()),
+            sheet_id: std::env::var("FERN_GOOGLE_SHEET_ID").ok(),
+        }
+    }
+}
+
+fn api_url(base: &str, segments: &[&str]) -> String {
+    let mut u = Url::parse(base).unwrap();
+    u.path_segments_mut().unwrap().extend(segments);
+    u.into()
+}
+
+/// Maps an error response to retry / give up / ask the user.
+fn classify(status: u16, body: &Value) -> Failure {
+    let msg = body["error"]["message"].as_str().unwrap_or("no message");
+    let msg = format!("HTTP {status}: {}", msg.chars().take(200).collect::<String>());
+    let reason = body["error"]["errors"][0]["reason"].as_str().unwrap_or("");
+    match status {
+        401 => Failure::Auth("Google rejected the login: run `fern login`".into()),
+        429 | 500..=599 => Failure::Retry(msg),
+        403 if reason.contains("ateLimit") || reason.contains("uotaExceeded") => Failure::Retry(msg),
+        _ => Failure::Permanent(msg),
+    }
+}
+
+fn day(rfc3339: &str) -> Result<NaiveDate, Failure> {
+    DateTime::parse_from_rfc3339(rfc3339)
+        .map(|d| d.date_naive())
+        .map_err(|e| Failure::Permanent(format!("bad date {rfc3339:?}: {e}")))
+}
+
+fn event_body(i: &Item) -> Result<Value, Failure> {
+    let start = i.start_at.as_deref().ok_or_else(|| Failure::Permanent("event has no start time (use --start)".into()))?;
+    let (s, e) = if i.all_day {
+        // the end date of an all-day event is exclusive
+        let last = day(i.end_at.as_deref().unwrap_or(start))?;
+        (day(start)?.to_string(), (last + Span::days(1)).to_string())
+    } else {
+        let t = DateTime::parse_from_rfc3339(start).map_err(|e| Failure::Permanent(format!("bad start: {e}")))?;
+        (start.to_string(), i.end_at.clone().unwrap_or_else(|| (t + Span::hours(1)).to_rfc3339()))
+    };
+    let k = if i.all_day { "date" } else { "dateTime" };
+    Ok(serde_json::json!({
+        "summary": i.title, "description": i.notes,
+        "start": { k: s }, "end": { k: e },
+    }))
+}
+
+impl<H: Http> Google<H> {
+    fn calendar(&mut self, e: &Entry, link: Option<&Link>) -> Result<Option<Link>, Failure> {
+        let item = snapshot(e);
+        let cal = self.calendar_id.clone();
+        let make = |id: &str, etag: Option<String>| Link { container_id: Some(cal.clone()), external_id: id.into(), etag };
+        match (e.op.as_str(), link) {
+            ("delete", None) => Ok(None),
+            ("delete", Some(l)) => {
+                let url = api_url("https://www.googleapis.com/calendar/v3/calendars", &[&cal, "events", &l.external_id]);
+                match self.http.request("DELETE", &url, None)? {
+                    (200..=299 | 404 | 410, _) => Ok(None), // already gone is fine
+                    (c, b) => Err(classify(c, &b)),
+                }
+            }
+            ("update", Some(l)) => {
+                let url = api_url("https://www.googleapis.com/calendar/v3/calendars", &[&cal, "events", &l.external_id]);
+                match self.http.request("PUT", &url, Some(&event_body(&item)?))? {
+                    (200..=299, b) => Ok(Some(make(&l.external_id, b["etag"].as_str().map(String::from)))),
+                    (404 | 410, _) => Err(Failure::Permanent("event was deleted on Google".into())),
+                    (c, b) => Err(classify(c, &b)),
+                }
+            }
+            // create, or an update whose create never got a link
+            _ => {
+                // The item id is the event id, so a retry after "created but link not saved" gets 409, not a duplicate.
+                let id = uuid::Uuid::parse_str(&item.id).map_err(|e| Failure::Permanent(e.to_string()))?.simple().to_string();
+                let mut body = event_body(&item)?;
+                body["id"] = id.clone().into();
+                let url = api_url("https://www.googleapis.com/calendar/v3/calendars", &[&cal, "events"]);
+                match self.http.request("POST", &url, Some(&body))? {
+                    (200..=299, b) => Ok(Some(make(&id, b["etag"].as_str().map(String::from)))),
+                    (409, _) => Ok(Some(make(&id, None))),
+                    (c, b) => Err(classify(c, &b)),
+                }
+            }
+        }
+    }
+
+    // shortcut: a retry after "appended but link not saved" can add a duplicate row (Sheets has no
+    // idempotency key); the item id is in the last column so duplicates are easy to spot and remove.
+    fn sheet(&mut self, e: &Entry) -> Result<Option<Link>, Failure> {
+        let sheet = self.sheet_id.clone().ok_or_else(|| Failure::Auth("set FERN_GOOGLE_SHEET_ID to the Google Sheet to log into".into()))?;
+        let i = snapshot(e);
+        let when = i.start_at.clone().or(i.due_at.clone()).unwrap_or_else(|| i.created_at.clone());
+        let row = [
+            when,
+            i.kind.clone(),
+            i.title.clone(),
+            i.amount.map(|a| a.to_string()).unwrap_or_default(),
+            i.currency.clone().unwrap_or_default(),
+            i.tags.clone().unwrap_or_default(),
+            i.notes.clone().unwrap_or_default(),
+            i.id.clone(),
+        ];
+        // no sheet name in the range = first tab (tab names are localized)
+        let mut url = Url::parse(&api_url("https://sheets.googleapis.com/v4/spreadsheets", &[&sheet, "values", "A:H:append"])).unwrap();
+        // RAW: a title like "=1+1" stays text instead of becoming a formula
+        url.query_pairs_mut().append_pair("valueInputOption", "RAW").append_pair("insertDataOption", "INSERT_ROWS");
+        match self.http.request("POST", url.as_str(), Some(&serde_json::json!({ "values": [row] })))? {
+            (200..=299, b) => Ok(Some(Link {
+                container_id: Some(sheet),
+                external_id: b["updates"]["updatedRange"].as_str().unwrap_or("appended").into(),
+                etag: None,
+            })),
+            (c, b) => Err(classify(c, &b)),
+        }
+    }
+}
+
+impl<H: Http> Remote for Google<H> {
+    fn push(&mut self, e: &Entry, link: Option<&Link>) -> Result<Option<Link>, Failure> {
+        match e.target.as_str() {
+            "google_calendar" => self.calendar(e, link),
+            "google_sheets" => self.sheet(e),
+            t => Err(Failure::Permanent(format!("unknown target {t}"))),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,6 +368,120 @@ mod tests {
         assert!(matches!(parse_callback("GET /?code=abc&state=evil HTTP/1.1", "s"), Some(Err(_))));
         assert!(matches!(parse_callback("GET /?error=access_denied&state=s HTTP/1.1", "s"), Some(Err(_))));
         assert_eq!(parse_callback("GET /favicon.ico HTTP/1.1", "s"), None);
+    }
+
+    use std::collections::VecDeque;
+
+    #[derive(Default)]
+    struct FakeHttp {
+        replies: VecDeque<(u16, Value)>,
+        calls: Vec<(String, String, Option<Value>)>,
+    }
+    impl Http for FakeHttp {
+        fn request(&mut self, m: &str, u: &str, b: Option<&Value>) -> Result<(u16, Value), Failure> {
+            self.calls.push((m.into(), u.into(), b.cloned()));
+            Ok(self.replies.pop_front().unwrap_or((200, serde_json::json!({}))))
+        }
+    }
+    fn g(replies: Vec<(u16, Value)>) -> Google<FakeHttp> {
+        Google {
+            http: FakeHttp { replies: replies.into(), calls: vec![] },
+            calendar_id: "me@x.com".into(),
+            sheet_id: Some("SHEET".into()),
+        }
+    }
+    fn entry(item: &Item, target: &str, op: &str) -> Entry {
+        Entry { id: 1, item_id: item.id.clone(), target: target.into(), op: op.into(), payload: serde_json::to_string(item).unwrap(), attempts: 0 }
+    }
+    fn timed(title: &str) -> Item {
+        let mut i = Item::new("event", title, "t");
+        i.start_at = Some("2030-05-01T15:00:00+07:00".into());
+        i
+    }
+    fn fail(r: Result<Option<Link>, Failure>) -> Failure {
+        r.err().expect("expected a failure")
+    }
+
+    #[test]
+    fn calendar_create_uses_item_id_as_event_id() {
+        let it = timed("meet");
+        let mut g = g(vec![(200, serde_json::json!({"etag": "E1"}))]);
+        let l = g.push(&entry(&it, "google_calendar", "create"), None).ok().unwrap().unwrap();
+        let (m, url, body) = &g.http.calls[0];
+        assert_eq!(m, "POST");
+        assert_eq!(url, "https://www.googleapis.com/calendar/v3/calendars/me@x.com/events");
+        let body = body.as_ref().unwrap();
+        assert_eq!(body["id"], it.id.replace('-', ""));
+        assert_eq!(body["end"]["dateTime"], "2030-05-01T16:00:00+07:00"); // default 1h
+        assert_eq!((l.external_id, l.etag.as_deref()), (it.id.replace('-', ""), Some("E1")));
+    }
+
+    #[test]
+    fn calendar_create_409_means_it_already_exists() {
+        let it = timed("meet");
+        let l = g(vec![(409, serde_json::json!({}))]).push(&entry(&it, "google_calendar", "create"), None).ok().unwrap();
+        assert_eq!(l.unwrap().external_id, it.id.replace('-', ""));
+    }
+
+    #[test]
+    fn calendar_update_puts_and_delete_tolerates_404() {
+        let it = timed("meet");
+        let link = Link { container_id: None, external_id: "ext".into(), etag: None };
+        let mut g1 = g(vec![]);
+        g1.push(&entry(&it, "google_calendar", "update"), Some(&link)).ok().unwrap();
+        assert_eq!((g1.http.calls[0].0.as_str(), g1.http.calls[0].1.ends_with("/events/ext")), ("PUT", true));
+        let mut g2 = g(vec![(404, serde_json::json!({}))]);
+        assert!(g2.push(&entry(&it, "google_calendar", "delete"), Some(&link)).ok().unwrap().is_none());
+        assert_eq!(g2.http.calls[0].0, "DELETE");
+    }
+
+    #[test]
+    fn all_day_end_is_exclusive() {
+        let mut it = timed("trip");
+        it.all_day = true;
+        it.end_at = Some("2030-05-03T00:00:00+07:00".into());
+        let b = event_body(&it).unwrap();
+        assert_eq!((b["start"]["date"].as_str(), b["end"]["date"].as_str()), (Some("2030-05-01"), Some("2030-05-04")));
+    }
+
+    #[test]
+    fn event_without_start_is_permanent() {
+        let it = Item::new("event", "when?", "t");
+        assert!(matches!(fail(g(vec![]).push(&entry(&it, "google_calendar", "create"), None)), Failure::Permanent(_)));
+    }
+
+    #[test]
+    fn errors_are_classified() {
+        let none = serde_json::json!({});
+        assert!(matches!(classify(503, &none), Failure::Retry(_)));
+        assert!(matches!(classify(429, &none), Failure::Retry(_)));
+        assert!(matches!(classify(400, &none), Failure::Permanent(_)));
+        assert!(matches!(classify(401, &none), Failure::Auth(_)));
+        let rate = serde_json::json!({"error": {"errors": [{"reason": "rateLimitExceeded"}]}});
+        assert!(matches!(classify(403, &rate), Failure::Retry(_)));
+        assert!(matches!(classify(403, &none), Failure::Permanent(_)));
+    }
+
+    #[test]
+    fn sheet_row_is_raw_and_has_item_id() {
+        let mut it = Item::new("expense", "=HYPERLINK(1)", "t");
+        it.amount = Some(45.5);
+        let mut g = g(vec![(200, serde_json::json!({"updates": {"updatedRange": "Tab!A7:H7"}}))]);
+        let l = g.push(&entry(&it, "google_sheets", "create"), None).ok().unwrap().unwrap();
+        let (_, url, body) = &g.http.calls[0];
+        assert!(url.contains("/spreadsheets/SHEET/values/A:H:append") && url.contains("valueInputOption=RAW"));
+        let row = &body.as_ref().unwrap()["values"][0];
+        assert_eq!((row[2].as_str(), row[3].as_str(), row[7].as_str()), (Some("=HYPERLINK(1)"), Some("45.5"), Some(it.id.as_str())));
+        assert_eq!(l.external_id, "Tab!A7:H7");
+    }
+
+    #[test]
+    fn sheet_without_config_asks_the_user() {
+        let it = Item::new("expense", "x", "t");
+        let mut gg = g(vec![]);
+        gg.sheet_id = None;
+        assert!(matches!(fail(gg.push(&entry(&it, "google_sheets", "create"), None)), Failure::Auth(_)));
+        assert!(gg.http.calls.is_empty());
     }
 
     /// Touches the real OS keychain, so it never runs in CI: `cargo test -- --ignored keychain`.
