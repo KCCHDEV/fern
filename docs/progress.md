@@ -80,3 +80,7 @@
 - Updates/deletes now follow the item's existing link (rule 2/3); settings only choose where new items go.
 - Google sign-in: Windows opens the browser via rundll32; waiting for the browser gives up after 5 minutes.
 - Tauri capability `core:default` added (needed for the `synced` event listener) and the app's Info.plist carries the Calendar/Reminders usage strings in case macOS attributes the helper's permission request to the parent app. **Both untested in the real window**; only the shipped `.app` shows which process the prompt names.
+
+## UI redesign
+- App UI restyled after `docs/design.md`: warm paper canvas, machined-frame composer, tactile dark/light keys, two-tone live headline ("วันนี้มี N อย่าง" / next item), mono day labels, raised rows, example chips, pixel-fern empty state, toast status, dark mode (follows the system), reduced-motion respected.
+- Checked in a browser pane with a mocked `__TAURI__` (light and dark, 520x720, settings dialog, add flow, item text stays inert). **Not checked in the real Tauri window.** Fonts are system fallbacks (Thai: Sukhumvit Set/Thonburi); bundling IBM Plex Sans Thai would need a font file added to the repo.

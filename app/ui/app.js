@@ -85,14 +85,27 @@ function row(i) {
   return li;
 }
 
+const FERN = '<svg viewBox="0 0 16 16" shape-rendering="crispEdges" aria-hidden="true"><path fill="currentColor" d="M7 1h2v2h2v2h2v2h-2V5H9v2h2v2H9V7H7v2H5V7h2V5H5v2H3V5h2V3h2z M7 9h2v6H7z"/></svg>';
+const EXAMPLES = ['พรุ่งนี้บ่ายสาม ประชุมลูกค้า 1 ชม.', 'ศุกร์หน้า ส่งรายงาน', 'กาแฟ 65 บาท', 'tomorrow 9am gym'];
+
+function headline() {
+  const today = bkk(new Date());
+  const left = items.filter((i) => !i.done_at && dayKey(i) === today && (i.kind === 'task' || (i.end_at || i.start_at) >= new Date().toISOString().slice(0, 16)));
+  const next = left.find((i) => when(i)) || left[0];
+  const late = items.filter((i) => !i.done_at && i.kind === 'task' && dayKey(i) && dayKey(i) < today).length;
+  $('h-main').textContent = left.length ? `วันนี้มี ${left.length} อย่าง` : late ? `ค้างอยู่ ${late} งาน` : 'วันนี้ว่าง';
+  $('h-sub').textContent = next ? `ถัดไป ${clock(next)} ${next.title}`.replace('  ', ' ') : late ? 'เริ่มจากอันที่เลยกำหนด' : 'พิมพ์อะไรสักอย่างเพื่อเริ่ม';
+}
+
 function render() {
+  headline();
   const list = $('list');
   list.replaceChildren();
   const gs = groups();
   if (!gs.length) {
-    const p = document.createElement('p');
+    const p = document.createElement('div');
     p.className = 'empty';
-    p.textContent = 'ยังไม่มีรายการ พิมพ์ด้านบนได้เลย';
+    p.innerHTML = FERN + '<b>ยังไม่มีอะไรรออยู่</b>พิมพ์หนึ่งบรรทัด Fern จัดให้ว่าจะไปอยู่ตรงไหน';
     list.append(p);
     return;
   }
@@ -204,6 +217,18 @@ async function login() {
 function boot() {
   const kind = $('draft-kind');
   for (const [k, v] of Object.entries(KIND_LABEL)) kind.append(new Option(v, k));
+  $('today').textContent = new Intl.DateTimeFormat('th-TH', { weekday: 'long', day: 'numeric', month: 'long', timeZone: 'Asia/Bangkok' }).format(new Date());
+  for (const ex of EXAMPLES) {
+    const c = Object.assign(document.createElement('button'), { type: 'button', className: 'chip', textContent: ex });
+    c.onclick = () => { $('text').value = ex; $('text').focus(); };
+    $('hints').append(c);
+  }
+  $('sync-quick').onclick = async () => {
+    $('sync-quick').classList.add('spin');
+    await invoke('sync_now').then((r) => say(r.error || r.lines.join(' · ') || 'ซิงก์แล้ว', !!r.error), fail);
+    $('sync-quick').classList.remove('spin');
+    refresh();
+  };
   $('apple').hidden = !/Mac/i.test(navigator.platform);
   $('add').addEventListener('submit', onAdd);
   $('draft').addEventListener('submit', onDraftSave);
