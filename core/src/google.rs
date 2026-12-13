@@ -70,16 +70,31 @@ fn parse_callback(request_line: &str, state: &str) -> Option<Result<String, Stri
     Some(Ok(code))
 }
 
-// shortcut: waits forever for the browser, Ctrl-C to abort; add a timeout if a GUI calls this.
-fn wait_for_code(listener: &TcpListener, state: &str) -> Result<String, String> {
+/// Waits for the browser to come back; gives up after `wait` so a closed tab cannot hang the app.
+fn wait_for_code(listener: &TcpListener, state: &str, wait: Duration) -> Result<String, String> {
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + wait;
     loop {
-        let (mut stream, _) = listener.accept().map_err(|e| e.to_string())?;
+        let mut stream = match listener.accept() {
+            Ok((s, _)) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err("sign-in timed out: try again".into());
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+        // A browser may open a connection and send nothing (preconnect): do not wait on it forever.
+        stream.set_nonblocking(false).map_err(|e| e.to_string())?;
+        stream.set_read_timeout(Some(Duration::from_secs(5))).map_err(|e| e.to_string())?;
         let mut line = String::new();
-        BufReader::new(&stream).read_line(&mut line).map_err(|e| e.to_string())?;
+        let _ = BufReader::new(&stream).read_line(&mut line);
         let result = parse_callback(&line, state);
         let (status, body) = match &result {
             Some(Ok(_)) => ("200 OK", "Fern is signed in to Google. You can close this tab."),
-            Some(Err(_)) => ("400 Bad Request", "Sign-in failed. Return to the terminal."),
+            Some(Err(_)) => ("400 Bad Request", "Sign-in failed. Return to Fern."),
             None => ("404 Not Found", ""),
         };
         let _ = write!(
@@ -91,6 +106,17 @@ fn wait_for_code(listener: &TcpListener, state: &str) -> Result<String, String> 
             return r;
         }
     }
+}
+
+/// Opens `url` in the default browser. Windows uses rundll32: `cmd /c start` breaks on the `&` in the URL.
+fn open_browser(url: &str) {
+    let _ = if cfg!(target_os = "macos") {
+        std::process::Command::new("open").arg(url).status()
+    } else if cfg!(windows) {
+        std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).status()
+    } else {
+        std::process::Command::new("xdg-open").arg(url).status()
+    };
 }
 
 /// True when a refresh token is stored (a sign-in happened on this device).
@@ -144,10 +170,8 @@ impl Auth {
         let state = uuid::Uuid::new_v4().to_string();
         let url = auth_url(&self.client_id, &redirect, &state, &pkce_challenge(&verifier));
         println!("Open this URL to sign in:\n{url}");
-        if cfg!(target_os = "macos") {
-            let _ = std::process::Command::new("open").arg(&url).status();
-        }
-        let code = wait_for_code(&listener, &state)?;
+        open_browser(&url);
+        let code = wait_for_code(&listener, &state, Duration::from_secs(300))?;
         let resp = self
             .token_request(&[
                 ("grant_type", "authorization_code"),
@@ -562,6 +586,31 @@ mod tests {
         let mut gg = g(vec![(404, serde_json::json!({}))]);
         gg.push(&entry(&it, "google_calendar", "update"), None).ok().unwrap();
         assert_eq!((gg.http.calls[0].0.as_str(), gg.http.calls[1].0.as_str()), ("PUT", "POST"));
+    }
+
+    #[test]
+    fn sign_in_gives_up_instead_of_hanging() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let t = Instant::now();
+        assert!(wait_for_code(&l, "s", Duration::from_millis(250)).unwrap_err().contains("timed out"));
+        assert!(t.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn the_callback_is_accepted_after_noise() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let client = std::thread::spawn(move || {
+            use std::io::Read;
+            for path in ["/favicon.ico", "/?code=abc&state=s"] {
+                let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                write!(c, "GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+                let mut sink = String::new();
+                let _ = c.read_to_string(&mut sink);
+            }
+        });
+        assert_eq!(wait_for_code(&l, "s", Duration::from_secs(5)), Ok("abc".into()));
+        client.join().unwrap();
     }
 
     /// Touches the real OS keychain, so it never runs in CI: `cargo test -- --ignored keychain`.
