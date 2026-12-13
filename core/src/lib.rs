@@ -1,8 +1,11 @@
 //! Fern core: single source of truth (SQLite, sync, Google/Graph clients, AI parser).
 
 use chrono::Utc;
+use serde::{Deserialize, Serialize};
 use rusqlite::{params, Connection, Result, Row};
 use std::path::Path;
+
+pub mod outbox;
 
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -35,7 +38,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Item {
     pub id: String,
     /// event | task | expense | habit | note (enforced by the schema)
@@ -102,15 +105,18 @@ fn from_row(r: &Row) -> Result<Item> {
     })
 }
 
+/// Writes the item and queues its pushes in one transaction.
 pub fn create(conn: &Connection, i: &Item) -> Result<()> {
-    conn.execute(
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
         &format!("INSERT INTO items ({COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)"),
         params![
             i.id, i.kind, i.title, i.notes, i.start_at, i.end_at, i.all_day, i.due_at, i.amount,
             i.currency, i.tags, i.origin, i.created_at, i.updated_at, i.deleted_at
         ],
     )?;
-    Ok(())
+    outbox::enqueue(&tx, i, "create")?;
+    tx.commit()
 }
 
 /// Deleted items are hidden: they stay in the table so sync can push the delete.
@@ -132,7 +138,8 @@ pub fn list(conn: &Connection) -> Result<Vec<Item>> {
 
 /// Returns false if the item does not exist or is deleted. Bumps `updated_at`.
 pub fn update(conn: &Connection, i: &Item) -> Result<bool> {
-    let n = conn.execute(
+    let tx = conn.unchecked_transaction()?;
+    let n = tx.execute(
         "UPDATE items SET type=?1, title=?2, notes=?3, start_at=?4, end_at=?5, all_day=?6, \
          due_at=?7, amount=?8, currency=?9, tags=?10, updated_at=?11 \
          WHERE id=?12 AND deleted_at IS NULL",
@@ -141,17 +148,22 @@ pub fn update(conn: &Connection, i: &Item) -> Result<bool> {
             i.currency, i.tags, Utc::now().to_rfc3339(), i.id
         ],
     )?;
+    if n > 0 {
+        outbox::enqueue(&tx, i, "update")?;
+    }
+    tx.commit()?;
     Ok(n > 0)
 }
 
 /// Soft delete. Returns false if the item does not exist or is already deleted.
 pub fn delete(conn: &Connection, id: &str) -> Result<bool> {
+    let tx = conn.unchecked_transaction()?;
+    let Some(item) = get(&tx, id)? else { return Ok(false) };
     let now = Utc::now().to_rfc3339();
-    let n = conn.execute(
-        "UPDATE items SET deleted_at=?1, updated_at=?1 WHERE id=?2 AND deleted_at IS NULL",
-        params![now, id],
-    )?;
-    Ok(n > 0)
+    tx.execute("UPDATE items SET deleted_at=?1, updated_at=?1 WHERE id=?2", params![now, id])?;
+    outbox::enqueue(&tx, &item, "delete")?;
+    tx.commit()?;
+    Ok(true)
 }
 
 #[cfg(test)]

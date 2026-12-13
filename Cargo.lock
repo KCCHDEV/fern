@@ -794,6 +794,8 @@ dependencies = [
  "chrono",
  "dirs 5.0.1",
  "rusqlite",
+ "serde",
+ "serde_json",
  "uuid",
 ]
 
