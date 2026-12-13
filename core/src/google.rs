@@ -1,7 +1,8 @@
 //! Google OAuth (desktop loopback + PKCE) and API clients. Tokens live in the OS keychain only.
 
 use crate::outbox::{snapshot, Entry, Failure, Link, Remote};
-use crate::Item;
+use crate::{set_setting, setting, Item};
+use rusqlite::Connection;
 use chrono::{DateTime, Duration as Span, NaiveDate};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::Value;
@@ -13,10 +14,15 @@ use std::{
 };
 use url::Url;
 
-// One consent for everything we will use (Tasks is for a later milestone) so users sign in once.
+// Least privilege, so Google's verification stays small and users see few permissions.
+// drive.file: only files Fern itself created (its log Sheet), never the user's other files.
+// Add Tasks etc. later with incremental consent instead of asking for it now.
 const SCOPES: &str = "https://www.googleapis.com/auth/calendar.events \
-                      https://www.googleapis.com/auth/spreadsheets \
-                      https://www.googleapis.com/auth/tasks";
+                      https://www.googleapis.com/auth/drive.file";
+// Public-app client, baked in at build time (Google treats a desktop client's secret as non-secret,
+// but it stays out of the repo). Env vars at run time override it for development.
+const BUILT_IN_CLIENT_ID: Option<&str> = option_env!("FERN_GOOGLE_CLIENT_ID");
+const BUILT_IN_CLIENT_SECRET: Option<&str> = option_env!("FERN_GOOGLE_CLIENT_SECRET");
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const KEYCHAIN_SERVICE: &str = "fern";
@@ -92,11 +98,11 @@ pub struct Auth {
 }
 
 impl Auth {
-    /// Client ID/secret come from the environment so they never enter the repo.
-    pub fn from_env() -> Result<Auth, String> {
-        let client_id = std::env::var("FERN_GOOGLE_CLIENT_ID")
-            .map_err(|_| "set FERN_GOOGLE_CLIENT_ID (and FERN_GOOGLE_CLIENT_SECRET) first")?;
-        Ok(Auth { client_id, client_secret: std::env::var("FERN_GOOGLE_CLIENT_SECRET").ok(), access: None })
+    pub fn new() -> Result<Auth, String> {
+        let pick = |name: &str, built_in: Option<&str>| std::env::var(name).ok().or(built_in.map(String::from));
+        let client_id = pick("FERN_GOOGLE_CLIENT_ID", BUILT_IN_CLIENT_ID)
+            .ok_or("this build has no Google client ID (set FERN_GOOGLE_CLIENT_ID when building)")?;
+        Ok(Auth { client_id, client_secret: pick("FERN_GOOGLE_CLIENT_SECRET", BUILT_IN_CLIENT_SECRET), access: None })
     }
 
     fn token_request(&self, form: &[(&str, &str)]) -> Result<Value, Failure> {
@@ -204,19 +210,17 @@ impl Http for Live {
     }
 }
 
-pub struct Google<H: Http> {
+pub struct Google<'a, H: Http> {
     pub http: H,
     pub calendar_id: String,
-    pub sheet_id: Option<String>,
+    /// Holds this user's settings, e.g. the Sheet Fern created for them.
+    pub db: &'a Connection,
 }
 
-impl Google<Live> {
-    pub fn from_env(auth: Auth) -> Self {
-        Google {
-            http: Live(auth),
-            calendar_id: std::env::var("FERN_GOOGLE_CALENDAR_ID").unwrap_or_else(|_| "primary".into()),
-            sheet_id: std::env::var("FERN_GOOGLE_SHEET_ID").ok(),
-        }
+impl<'a> Google<'a, Live> {
+    pub fn new(auth: Auth, db: &'a Connection) -> Self {
+        // shortcut: always the primary calendar until M5 adds a calendar picker.
+        Google { http: Live(auth), calendar_id: "primary".into(), db }
     }
 }
 
@@ -262,7 +266,7 @@ fn event_body(i: &Item) -> Result<Value, Failure> {
     }))
 }
 
-impl<H: Http> Google<H> {
+impl<H: Http> Google<'_, H> {
     fn calendar(&mut self, e: &Entry, link: Option<&Link>) -> Result<Option<Link>, Failure> {
         let item = snapshot(e);
         let cal = self.calendar_id.clone();
@@ -300,10 +304,36 @@ impl<H: Http> Google<H> {
         }
     }
 
+    /// The user's own log Sheet: created on first use (drive.file lets Fern touch only its own file).
+    fn sheet_id(&mut self) -> Result<String, Failure> {
+        let db_err = |e: rusqlite::Error| Failure::Retry(format!("local database: {e}"));
+        if let Some(id) = setting(self.db, "google_sheet_id").map_err(db_err)? {
+            return Ok(id);
+        }
+        let body = serde_json::json!({ "properties": { "title": "Fern" } });
+        let id = match self.http.request("POST", "https://sheets.googleapis.com/v4/spreadsheets", Some(&body))? {
+            (200..=299, b) => b["spreadsheetId"].as_str().map(String::from).ok_or_else(|| Failure::Retry("no spreadsheetId".into()))?,
+            (c, b) => return Err(classify(c, &b)),
+        };
+        // shortcut: a crash between creating the Sheet and saving its id leaves one orphan Sheet.
+        set_setting(self.db, "google_sheet_id", &id).map_err(db_err)?;
+        let header = ["When", "Type", "Title", "Amount", "Currency", "Tags", "Notes", "Item id"].map(String::from);
+        let _ = self.append(&id, &header); // cosmetic: rows still work without a header
+        Ok(id)
+    }
+
+    fn append(&mut self, sheet: &str, row: &[String]) -> Result<(u16, Value), Failure> {
+        // no sheet name in the range = first tab (tab names are localized)
+        let mut url = Url::parse(&api_url("https://sheets.googleapis.com/v4/spreadsheets", &[sheet, "values", "A:H:append"])).unwrap();
+        // RAW: a title like "=1+1" stays text instead of becoming a formula
+        url.query_pairs_mut().append_pair("valueInputOption", "RAW").append_pair("insertDataOption", "INSERT_ROWS");
+        self.http.request("POST", url.as_str(), Some(&serde_json::json!({ "values": [row] })))
+    }
+
     // shortcut: a retry after "appended but link not saved" can add a duplicate row (Sheets has no
     // idempotency key); the item id is in the last column so duplicates are easy to spot and remove.
     fn sheet(&mut self, e: &Entry) -> Result<Option<Link>, Failure> {
-        let sheet = self.sheet_id.clone().ok_or_else(|| Failure::Auth("set FERN_GOOGLE_SHEET_ID to the Google Sheet to log into".into()))?;
+        let sheet = self.sheet_id()?;
         let i = snapshot(e);
         let when = i.start_at.clone().or(i.due_at.clone()).unwrap_or_else(|| i.created_at.clone());
         let row = [
@@ -316,11 +346,7 @@ impl<H: Http> Google<H> {
             i.notes.clone().unwrap_or_default(),
             i.id.clone(),
         ];
-        // no sheet name in the range = first tab (tab names are localized)
-        let mut url = Url::parse(&api_url("https://sheets.googleapis.com/v4/spreadsheets", &[&sheet, "values", "A:H:append"])).unwrap();
-        // RAW: a title like "=1+1" stays text instead of becoming a formula
-        url.query_pairs_mut().append_pair("valueInputOption", "RAW").append_pair("insertDataOption", "INSERT_ROWS");
-        match self.http.request("POST", url.as_str(), Some(&serde_json::json!({ "values": [row] })))? {
+        match self.append(&sheet, &row)? {
             (200..=299, b) => Ok(Some(Link {
                 container_id: Some(sheet),
                 external_id: b["updates"]["updatedRange"].as_str().unwrap_or("appended").into(),
@@ -331,7 +357,7 @@ impl<H: Http> Google<H> {
     }
 }
 
-impl<H: Http> Remote for Google<H> {
+impl<H: Http> Remote for Google<'_, H> {
     fn push(&mut self, e: &Entry, link: Option<&Link>) -> Result<Option<Link>, Failure> {
         match e.target.as_str() {
             "google_calendar" => self.calendar(e, link),
@@ -359,7 +385,8 @@ mod tests {
         let q: std::collections::HashMap<_, _> = u.query_pairs().into_owned().collect();
         assert_eq!(q["code_challenge_method"], "S256");
         assert_eq!((q["state"].as_str(), q["access_type"].as_str()), ("st", "offline"));
-        assert!(q["scope"].contains("calendar.events") && q["scope"].contains("spreadsheets"));
+        assert!(q["scope"].contains("calendar.events") && q["scope"].contains("drive.file"));
+        assert!(!q["scope"].contains("auth/spreadsheets")); // no access to the user's other Sheets
     }
 
     #[test]
@@ -383,12 +410,10 @@ mod tests {
             Ok(self.replies.pop_front().unwrap_or((200, serde_json::json!({}))))
         }
     }
-    fn g(replies: Vec<(u16, Value)>) -> Google<FakeHttp> {
-        Google {
-            http: FakeHttp { replies: replies.into(), calls: vec![] },
-            calendar_id: "me@x.com".into(),
-            sheet_id: Some("SHEET".into()),
-        }
+    fn g(replies: Vec<(u16, Value)>) -> Google<'static, FakeHttp> {
+        let db: &'static Connection = Box::leak(Box::new(crate::open_in_memory().unwrap())); // test-only
+        set_setting(db, "google_sheet_id", "SHEET").unwrap();
+        Google { http: FakeHttp { replies: replies.into(), calls: vec![] }, calendar_id: "me@x.com".into(), db }
     }
     fn entry(item: &Item, target: &str, op: &str) -> Entry {
         Entry { id: 1, item_id: item.id.clone(), target: target.into(), op: op.into(), payload: serde_json::to_string(item).unwrap(), attempts: 0 }
@@ -476,12 +501,18 @@ mod tests {
     }
 
     #[test]
-    fn sheet_without_config_asks_the_user() {
+    fn first_sheet_write_creates_the_users_own_sheet_once() {
         let it = Item::new("expense", "x", "t");
-        let mut gg = g(vec![]);
-        gg.sheet_id = None;
-        assert!(matches!(fail(gg.push(&entry(&it, "google_sheets", "create"), None)), Failure::Auth(_)));
-        assert!(gg.http.calls.is_empty());
+        let created = serde_json::json!({"spreadsheetId": "NEW"});
+        let mut gg = g(vec![(200, created)]);
+        gg.db.execute("DELETE FROM settings", []).unwrap();
+        gg.push(&entry(&it, "google_sheets", "create"), None).ok().unwrap();
+        let urls: Vec<_> = gg.http.calls.iter().map(|c| c.1.as_str()).collect();
+        assert_eq!(urls[0], "https://sheets.googleapis.com/v4/spreadsheets");
+        assert!(urls[1].contains("/spreadsheets/NEW/values/") && urls[2].contains("/spreadsheets/NEW/values/")); // header, row
+        assert_eq!(setting(gg.db, "google_sheet_id").unwrap().as_deref(), Some("NEW"));
+        gg.push(&entry(&it, "google_sheets", "create"), None).ok().unwrap();
+        assert_eq!(gg.http.calls.len(), 4); // second row reuses the saved sheet: no new create
     }
 
     /// Touches the real OS keychain, so it never runs in CI: `cargo test -- --ignored keychain`.

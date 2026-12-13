@@ -5,8 +5,8 @@ use std::{env, error::Error, fs, path::PathBuf, process::exit};
 const KINDS: [&str; 5] = ["event", "task", "expense", "habit", "note"];
 const USAGE: &str = "usage: fern add [--type event|task|expense|habit|note] [--start RFC3339] [--end RFC3339] [--all-day] [--amount N] <title>
        fern list
-       fern login   sign in to Google (needs FERN_GOOGLE_CLIENT_ID / _SECRET)
-       fern sync    push queued changes (set FERN_GOOGLE_SHEET_ID for expenses/habits)";
+       fern login   sign in to Google in your browser
+       fern sync    push queued changes to Google";
 
 fn db_path() -> PathBuf {
     env::var_os("FERN_DB").map(PathBuf::from).unwrap_or_else(|| {
@@ -52,8 +52,9 @@ fn add(path: &PathBuf, mut args: Vec<String>) -> Result<(), Box<dyn Error>> {
 }
 
 fn sync(path: &PathBuf) -> Result<(), Box<dyn Error>> {
-    let mut google = Google::from_env(Auth::from_env()?);
-    let r = outbox::process(&open(path)?, &mut google)?;
+    let db = open(path)?;
+    let mut google = Google::new(Auth::new()?, &db);
+    let r = outbox::process(&db, &mut google)?;
     println!("synced {}, will retry {}, failed {}", r.done, r.retried, r.failed);
     if let Some(e) = r.auth_error {
         return Err(e.into());
@@ -78,7 +79,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 println!("{:<8} {:<26} {}", i.kind, when, i.title);
             }
         }
-        Some("login") => Auth::from_env()?.login()?,
+        Some("login") => Auth::new()?.login()?,
         Some("sync") => sync(&path)?,
         _ => return Err(USAGE.into()),
     }
