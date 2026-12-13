@@ -1,0 +1,13 @@
+target/
+node_modules/
+.build/
+.swiftpm/
+*.xcodeproj/xcuserdata/
+app/src-tauri/gen/
+.DS_Store
+# secrets and local data: never commit
+.env
+credentials.json
+*.sqlite
+*.sqlite3
+*.db

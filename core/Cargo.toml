@@ -1,0 +1,11 @@
+[package]
+name = "fern-core"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "fern_core"
+
+[[bin]]
+name = "fern"
+path = "src/main.rs"
